@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#080d1a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="LankaDrive AI — Standalone Smart Dashcam, Vision Safety Alerts & Bilingual Sri Lankan GPS Tour Guide PWA." />
+  <title>LankaDrive AI — Smart Dashcam &amp; Co-Pilot</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070c18'/%3E%3Cpath d='M16 48 L28 18 L36 18 L48 48' fill='none' stroke='%2300e5ff' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='16' r='5' fill='%23ff1744'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Full-screen Video & Canvas Viewport -->
+    <div class="viewport-layer">
+      <video id="cameraVideo" class="camera-video" autoplay playsinline muted></video>
+      <canvas id="demoCanvas" class="demo-canvas hidden"></canvas>
+      <canvas id="hudCanvas" class="hud-canvas"></canvas>
+      <div id="darkHudVeil" class="dark-hud-veil hidden" aria-hidden="true"></div>
+      <div id="cameraPlaceholder" class="camera-placeholder">
+        <div class="placeholder-card glass-panel">
+          <div class="brand-badge">LANKADRIVE AI</div>
+          <h1>Smart Dashcam &amp; Co-Pilot</h1>
+          <p>Grant camera &amp; GPS access for live road monitoring, or launch <strong>Demo Drive Mode</strong> to test every feature indoors.</p>
+          <div class="placeholder-actions">
+            <button id="btnInitCamera" class="btn-primary">
+              <span class="icon">📷</span> Enable Camera &amp; GPS
+            </button>
+            <button id="btnQuickDemo" class="btn-accent">
+              <span class="icon">🛣️</span> Start Demo Drive
+            </button>
+          </div>
+          <p id="initStatusMsg" class="status-hint">Ready • 3-min Loop REC • 4 FPS Vision • Bilingual SI/EN</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Top Status HUD Bar -->
+    <header class="top-bar glass-panel" role="banner">
+      <div class="top-group top-left">
+        <!-- Speedometer -->
+        <div class="speed-cluster" title="Vehicle Speed &amp; Heading">
+          <span id="speedValue" class="speed-value">0</span>
+          <div class="speed-meta">
+            <span class="speed-unit">km/h</span>
+            <span id="headingBadge" class="heading-badge">N 0°</span>
+          </div>
+        </div>
+
+        <!-- REC Status & Loop Buffer -->
+        <button id="btnClipsDrawer" class="rec-pill" title="View recorded 3-minute loop clips">
+          <span id="recDot" class="rec-dot"></span>
+          <span id="recTimer" class="rec-timer">00:00</span>
+          <span id="clipCountBadge" class="clip-count">0/3</span>
+        </button>
+      </div>
+
+      <div class="top-group top-center">
+        <div class="brand-mini">
+          <span class="brand-title">LankaDrive <span class="accent-text">AI</span></span>
+          <span id="gpsPill" class="gps-pill status-searching">
+            <span class="gps-dot"></span>
+            <span id="gpsStatusText">GPS Wait</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="top-group top-right">
+        <!-- Wake Lock Indicator -->
+        <span id="wakeLockBadge" class="mini-badge hidden" title="Screen Wake Lock Active">☀️</span>
+
+        <!-- Camera / Driver Monitor Toggle -->
+        <button id="btnCameraMode" class="hud-chip" title="Switch between Road View (Rear) and Driver Monitor (Front)">
+          <span id="cameraModeIcon">🚗</span>
+          <span id="cameraModeLabel">Road</span>
+        </button>
+
+        <!-- Lane Calibration Toggle -->
+        <button id="btnCalibrate" class="hud-chip" title="Adjust Lane Guide Lines">
+          <span>📐</span>
+          <span class="hide-xs">Lanes</span>
+        </button>
+
+        <!-- Language Switcher -->
+        <button id="btnLanguage" class="hud-chip lang-chip" title="Cycle Voice Language (Sinhala / English / Both)">
+          <span id="langLabel">SI+EN</span>
+        </button>
+
+        <!-- Dark HUD Battery Saver -->
+        <button id="btnDarkHud" class="hud-chip" title="Toggle Dark HUD Battery-Saver Mode">
+          <span id="darkHudIcon">🌙</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Priority 1 Safety Alert Banner -->
+    <div id="safetyBanner" class="safety-banner hidden" role="alert" aria-live="assertive">
+      <div class="safety-banner-inner">
+        <span id="safetyIcon" class="safety-icon">⚠️</span>
+        <div class="safety-text-wrap">
+          <div id="safetyTitle" class="safety-title">HAZARD AHEAD</div>
+          <div id="safetySubtitle" class="safety-subtitle">අවධානයෙන්! ඉදිරියෙන් බාධකයක් තිබෙනවා.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Ahead POI Pill -->
+    <div id="poiAheadCard" class="poi-card poi-ahead glass-panel hidden" aria-live="polite">
+      <div class="poi-dir-tag">▲ AHEAD</div>
+      <div class="poi-body">
+        <span id="poiAheadIcon" class="poi-icon">📍</span>
+        <div class="poi-info">
+          <div id="poiAheadName" class="poi-name">Place Ahead</div>
+          <div id="poiAheadMeta" class="poi-meta">Landmark • 120m</div>
+        </div>
+      </div>
+      <div class="poi-progress"><div id="poiAheadProgress" class="poi-progress-bar"></div></div>
+    </div>
+
+    <!-- Left Sliding POI Alert Card -->
+    <aside id="poiLeftCard" class="poi-card poi-left glass-panel hidden" aria-live="polite">
+      <div class="poi-dir-tag">◀ LEFT SIDE</div>
+      <div class="poi-body">
+        <span id="poiLeftIcon" class="poi-icon">🏛️</span>
+        <div class="poi-info">
+          <div id="poiLeftName" class="poi-name">Galle Face Hotel</div>
+          <div id="poiLeftMeta" class="poi-meta">Hotel • 95m</div>
+          <div id="poiLeftSi" class="poi-si">වම් පසින් පසු කරමින් සිටී</div>
+        </div>
+      </div>
+      <div class="poi-progress"><div id="poiLeftProgress" class="poi-progress-bar"></div></div>
+    </aside>
+
+    <!-- Right Sliding POI Alert Card -->
+    <aside id="poiRightCard" class="poi-card poi-right glass-panel hidden" aria-live="polite">
+      <div class="poi-dir-tag">RIGHT SIDE ▶</div>
+      <div class="poi-body">
+        <span id="poiRightIcon" class="poi-icon">🚔</span>
+        <div class="poi-info">
+          <div id="poiRightName" class="poi-name">Fort Police Station</div>
+          <div id="poiRightMeta" class="poi-meta">Police • 110m</div>
+          <div id="poiRightSi" class="poi-si">දකුණු පසින් පොලිස් ස්ථානයක් ඇත</div>
+        </div>
+      </div>
+      <div class="poi-progress"><div id="poiRightProgress" class="poi-progress-bar"></div></div>
+    </aside>
+
+    <!-- Voice Subtitle / Toast Bar -->
+    <div id="voiceToast" class="voice-toast glass-panel hidden" aria-live="polite">
+      <span id="voicePriorityDot" class="voice-dot"></span>
+      <span id="voiceToastText">Voice ready</span>
+    </div>
+
+    <!-- Demo Drive Floating Toolbar (visible only in Demo Mode) -->
+    <div id="demoToolbar" class="demo-toolbar glass-panel hidden">
+      <div class="demo-header">
+        <span class="demo-badge">DEMO DRIVE • COLOMBO GALLE RD</span>
+        <span id="demoCoords" class="demo-coords">6.9271, 79.8445</span>
+      </div>
+      <div class="demo-actions">
+        <button id="btnDemoHazard" class="demo-btn danger">⚠ Hazard</button>
+        <button id="btnDemoDrift" class="demo-btn warn">⇄ Lane Drift</button>
+        <button id="btnDemoPoi" class="demo-btn info">📍 Next POI</button>
+        <label class="demo-speed-wrap">
+          <span>Speed</span>
+          <input id="demoSpeedSlider" type="range" min="15" max="90" value="48" />
+        </label>
+      </div>
+    </div>
+
+    <!-- Lane Guide Calibration Popover -->
+    <div id="calibrationPanel" class="floating-panel glass-panel hidden" role="dialog" aria-label="Lane Guide Calibration">
+      <div class="panel-header">
+        <h3>Lane Guide Calibration</h3>
+        <button id="btnCloseCalib" class="icon-close" aria-label="Close">✕</button>
+      </div>
+      <div class="calib-control">
+        <label for="calibHorizon">Horizon Height <span id="calibHorizonVal">56%</span></label>
+        <input id="calibHorizon" type="range" min="35" max="72" value="56" />
+      </div>
+      <div class="calib-control">
+        <label for="calibWidth">Lane Width <span id="calibWidthVal">68%</span></label>
+        <input id="calibWidth" type="range" min="36" max="92" value="68" />
+      </div>
+      <div class="calib-control">
+        <label for="calibOffset">Center Offset <span id="calibOffsetVal">0%</span></label>
+        <input id="calibOffset" type="range" min="-20" max="20" value="0" />
+      </div>
+      <div class="calib-control">
+        <label for="calibSensitivity">Vision Sensitivity <span id="calibSensitivityVal">Med</span></label>
+        <input id="calibSensitivity" type="range" min="1" max="3" value="2" />
+      </div>
+      <button id="btnResetCalib" class="btn-secondary full-width">Reset Defaults</button>
+    </div>
+
+    <!-- Stored Loop Clips Drawer -->
+    <div id="clipsModal" class="floating-panel glass-panel hidden" role="dialog" aria-label="Loop Recording Clips">
+      <div class="panel-header">
+        <h3>Loop Buffer (Latest 3 Clips)</h3>
+        <button id="btnCloseClips" class="icon-close" aria-label="Close">✕</button>
+      </div>
+      <p class="panel-note">3-minute loop segments stored in browser IndexedDB. Tap Save to download any clip.</p>
+      <div id="clipsList" class="clips-list">
+        <div class="empty-clips">No clips recorded yet. Press REC to start loop recording.</div>
+      </div>
+    </div>
+
+    <!-- Bottom Control Dock -->
+    <nav class="bottom-dock glass-panel" aria-label="Co-Pilot Controls">
+      <button id="btnRec" class="dock-btn" aria-pressed="false">
+        <span class="dock-icon rec-icon">⏺</span>
+        <span class="dock-label">REC</span>
+      </button>
+
+      <button id="btnSaveClip" class="dock-btn">
+        <span class="dock-icon">🔒</span>
+        <span class="dock-label">Save Clip</span>
+      </button>
+
+      <button id="btnSafety" class="dock-btn active" aria-pressed="true">
+        <span class="dock-icon">🛡️</span>
+        <span class="dock-label">Safety On</span>
+      </button>
+
+      <button id="btnTourGuide" class="dock-btn active" aria-pressed="true">
+        <span class="dock-icon">🧭</span>
+        <span class="dock-label">Tour On</span>
+      </button>
+
+      <button id="btnMute" class="dock-btn" aria-pressed="false">
+        <span class="dock-icon" id="muteIcon">🔊</span>
+        <span class="dock-label" id="muteLabel">Voice On</span>
+      </button>
+
+      <button id="btnDemoMode" class="dock-btn" aria-pressed="false">
+        <span class="dock-icon">🛣️</span>
+        <span class="dock-label">Demo Drive</span>
+      </button>
+    </nav>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
