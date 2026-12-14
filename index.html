@@ -21,6 +21,7 @@
       <video id="cameraVideo" class="camera-video" autoplay playsinline muted></video>
       <canvas id="demoCanvas" class="demo-canvas hidden"></canvas>
       <canvas id="hudCanvas" class="hud-canvas"></canvas>
+      <div id="driverAlertBorder" class="driver-alert-border hidden" aria-hidden="true"></div>
       <div id="darkHudVeil" class="dark-hud-veil hidden" aria-hidden="true"></div>
       <div id="cameraPlaceholder" class="camera-placeholder">
         <div class="placeholder-card glass-panel">
@@ -145,6 +146,12 @@
       <span>🗺️</span>
       <span>Map</span>
     </button>
+
+    <!-- Driver Monitor AI Status Badge (Visible in Front Camera Mode, Always Un-Mirrored) -->
+    <div id="driverStatusBadge" class="driver-status-badge glass-panel state-loading hidden" role="status" aria-live="polite">
+      <div id="driverStatusLabel" class="driver-status-label">⏳ Loading Driver AI...</div>
+      <div id="driverStatusMeta" class="driver-status-meta">MediaPipe Face Landmarker • 9 FPS</div>
+    </div>
 
     <!-- Priority 1 / 2 Safety Alert Banner -->
     <div id="safetyBanner" class="safety-banner hidden" role="alert" aria-live="assertive">

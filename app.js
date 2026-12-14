@@ -112,6 +112,10 @@
     cameraVideo: document.getElementById('cameraVideo'),
     demoCanvas: document.getElementById('demoCanvas'),
     hudCanvas: document.getElementById('hudCanvas'),
+    driverAlertBorder: document.getElementById('driverAlertBorder'),
+    driverStatusBadge: document.getElementById('driverStatusBadge'),
+    driverStatusLabel: document.getElementById('driverStatusLabel'),
+    driverStatusMeta: document.getElementById('driverStatusMeta'),
     darkHudVeil: document.getElementById('darkHudVeil'),
     cameraPlaceholder: document.getElementById('cameraPlaceholder'),
     initStatusMsg: document.getElementById('initStatusMsg'),
@@ -345,8 +349,19 @@
     return dirs[idx];
   }
 
-  function angleDiff(a, b) {
-    return ((a - b + 540) % 360) - 180;
+  function normalizeDeg(deg) {
+    return ((deg % 360) + 360) % 360;
+  }
+
+  /**
+   * Signed relative bearing in [-180, +180):
+   *   Positive (+15° to +135°) = RIGHT
+   *   Negative (-135° to -15°) = LEFT
+   */
+  function angleDiff(targetBearing, carHeading) {
+    const t = normalizeDeg(targetBearing);
+    const h = normalizeDeg(carHeading);
+    return ((t - h + 540) % 360) - 180;
   }
 
   /**
@@ -383,14 +398,14 @@
   /**
    * Relative bearing in [-180, +180):
    *   LEFT  : -135° to -15°
-   *   AHEAD : -15° to 15°
-   *   RIGHT : 15° to 135°
+   *   AHEAD : -15° to +15°
+   *   RIGHT : +15° to +135°
    */
-  function classifyRelativeDirection(poiBearing, carHeading) {
-    const diff = angleDiff(poiBearing, carHeading);
-    if (diff >= -135 && diff < -15) return { side: 'left', diff };
-    if (diff > 15 && diff <= 135) return { side: 'right', diff };
-    if (diff >= -15 && diff <= 15) return { side: 'ahead', diff };
+  function classifyRelativeDirection(targetBearing, carHeading) {
+    const diff = angleDiff(targetBearing, carHeading);
+    if (diff >= 15 && diff <= 135) return { side: 'right', diff };
+    if (diff <= -15 && diff >= -135) return { side: 'left', diff };
+    if (diff > -15 && diff < 15) return { side: 'ahead', diff };
     return { side: 'behind', diff };
   }
 
@@ -1676,14 +1691,11 @@
 
     function tick4FPS() {
       if (!state.safetyEnabled) return;
+      // Front-camera Driver Monitor is handled by MediaPipe Face Landmarker (DriverMonitorAI)
+      if (state.facingMode === 'user') return;
       const luma = captureFrameLuma();
       if (!luma) return;
-
-      if (state.facingMode === 'user') {
-        analyzeDriverFrame(luma);
-      } else {
-        analyzeRoadFrame(luma);
-      }
+      analyzeRoadFrame(luma);
     }
 
     function start() {
@@ -1865,38 +1877,9 @@
       ctx.fillText(label, geom.centerX, geom.horizonY - boxH * 0.42);
     }
 
-    function renderDriverHud(w, h, now) {
-      const drowsyActive = now < state.activeDrowsyUntil;
-      const cx = w / 2;
-      const cy = h * 0.46;
-      const rx = Math.min(w, h) * 0.22;
-      const ry = Math.min(w, h) * 0.3;
-
-      ctx.save();
-      ctx.strokeStyle = drowsyActive ? '#ff1744' : 'rgba(255, 213, 79, 0.8)';
-      ctx.lineWidth = drowsyActive ? 4 : 2.5;
-      ctx.setLineDash([10, 8]);
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.setLineDash([]);
-      ctx.strokeStyle = drowsyActive ? '#ff5252' : 'rgba(0, 229, 255, 0.65)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(cx - rx * 0.75, cy - ry * 0.12);
-      ctx.lineTo(cx + rx * 0.75, cy - ry * 0.12);
-      ctx.stroke();
-
-      ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      ctx.fillStyle = drowsyActive ? '#ff8a9f' : '#ffe082';
-      ctx.textAlign = 'center';
-      ctx.fillText(
-        drowsyActive ? 'DROWSINESS / HEAD-NOD DETECTED' : 'DRIVER MONITOR • ALIGN FACE IN FRAME',
-        cx,
-        cy + ry + 26
-      );
-      ctx.restore();
+    function renderDriverHud() {
+      // Dummy center ellipse removed: real-time MediaPipe Face Landmarker drives
+      // the un-mirrored Driver Status Badge & red critical edge border flash.
     }
 
     function loop() {
@@ -1922,7 +1905,438 @@
   })();
 
   /* ------------------------------------------------------------------------
-     Module 8: Live Side Mini-Map (Leaflet.js + CARTO Dark Matter + Heading-Up)
+     Module 7B: Real-Time Driver Monitor AI (MediaPipe Face Landmarker ~9 FPS)
+     Detects:
+       1. Microsleep / Eyes Closed (> 1.5s, eyeBlinkLeft/Right > 0.55) -> Priority 1
+       2. Fatigue: Frequent Blinking (> 12/30s) or Yawning (jawOpen > 0.65 > 1.2s) -> Priority 2
+       3. Distraction: Looking Away / Head Nodding (> 2.5s) or Erratic Head Motion -> Priority 2
+     ------------------------------------------------------------------------ */
+  const DriverMonitorAI = (() => {
+    const TASKS_VISION_ESM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm';
+    const TASKS_VISION_WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+    const FACE_MODEL_URL =
+      'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+    const DETECT_INTERVAL_MS = 110;      // ~9 FPS (smooth, low heat)
+    const EYES_CLOSED_THRESH = 0.55;
+    const EYES_CLOSED_HOLD_MS = 1500;    // > 1.5s continuous eyes closed
+    const YAWN_THRESH = 0.65;
+    const YAWN_HOLD_MS = 1200;           // > 1.2s continuous yawning
+    const BLINK_WINDOW_MS = 30000;       // rolling 30-second blink window
+    const BLINK_LIMIT_30S = 12;          // > 12 blinks/30s = fatigue
+    const DISTRACT_HOLD_MS = 2500;       // > 2.5s looking away / head nodding
+
+    let faceLandmarker = null;
+    let isLoading = false;
+    let loadFailed = false;
+    let detectTimer = null;
+    let lastVideoTimeMs = -1;
+
+    // Detection state & rolling windows
+    let eyesClosedSince = null;
+    let wasBlinking = false;
+    let blinkStartAt = 0;
+    let blinkTimestamps = [];
+    let yawnSince = null;
+    let distractedSince = null;
+    let neutralPitch = null;
+    let headMotionHistory = []; // { t, yaw, pitch }
+    let noFaceSince = null;
+
+    // Alert cooldowns
+    let lastMicrosleepAlert = 0;
+    let lastFatigueAlert = 0;
+    let lastDistractionAlert = 0;
+    let criticalFlashUntil = 0;
+
+    function resetTrackers() {
+      eyesClosedSince = null;
+      wasBlinking = false;
+      blinkStartAt = 0;
+      blinkTimestamps = [];
+      yawnSince = null;
+      distractedSince = null;
+      neutralPitch = null;
+      headMotionHistory = [];
+      noFaceSince = null;
+      criticalFlashUntil = 0;
+      dom.driverAlertBorder.classList.add('hidden');
+    }
+
+    function setBadge(stateClass, label, metaText = '') {
+      dom.driverStatusBadge.classList.remove(
+        'state-alert',
+        'state-fatigue',
+        'state-distracted',
+        'state-critical',
+        'state-loading'
+      );
+      dom.driverStatusBadge.classList.add(stateClass);
+      dom.driverStatusLabel.textContent = label;
+      if (metaText) dom.driverStatusMeta.textContent = metaText;
+    }
+
+    async function ensureModelLoaded() {
+      if (faceLandmarker) return true;
+      if (isLoading) return false;
+      isLoading = true;
+      loadFailed = false;
+      setBadge('state-loading', '⏳ Loading Driver AI...', 'MediaPipe Face Landmarker • Initializing');
+
+      try {
+        const vision = await import(TASKS_VISION_ESM);
+        const { FilesetResolver, FaceLandmarker } = vision;
+        const filesetResolver = await FilesetResolver.forVisionTasks(TASKS_VISION_WASM);
+
+        try {
+          faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
+            baseOptions: {
+              modelAssetPath: FACE_MODEL_URL,
+              delegate: 'GPU',
+            },
+            runningMode: 'VIDEO',
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+          });
+        } catch (_) {
+          // Fallback to CPU delegate on devices without WebGL2 GPU acceleration
+          faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
+            baseOptions: {
+              modelAssetPath: FACE_MODEL_URL,
+              delegate: 'CPU',
+            },
+            runningMode: 'VIDEO',
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+          });
+        }
+
+        isLoading = false;
+        setBadge('state-alert', '🟢 Driver Alert', 'MediaPipe Face AI Active • 9 FPS');
+        return true;
+      } catch (err) {
+        isLoading = false;
+        loadFailed = true;
+        setBadge('state-loading', '⚠️ Driver AI Offline', 'Requires internet once to load MediaPipe model');
+        return false;
+      }
+    }
+
+    function triggerMicrosleep(now) {
+      criticalFlashUntil = now + 2600;
+      dom.driverAlertBorder.classList.remove('hidden');
+      setBadge('state-critical', '🔴 WAKE UP! Eyes Closed', 'Microsleep detected (> 1.5s)');
+
+      if (now - lastMicrosleepAlert < 5000) return;
+      lastMicrosleepAlert = now;
+      state.activeDrowsyUntil = now + 3500;
+
+      AudioAlert.playCriticalChime();
+      showSafetyBanner({
+        icon: '🔴',
+        title: 'WAKE UP! EYES CLOSED',
+        subtitle: 'Wake up! Please stay alert. • නිදිමතයි! කරුණාකර අවදියෙන් සිටින්න.',
+        level: 'danger',
+        durationMs: 3600,
+      });
+
+      VoiceEngine.speakCritical(
+        'Wake up! Please stay alert.',
+        'නිදිමතයි! කරුණාකර අවදියෙන් සිටින්න.'
+      );
+    }
+
+    function triggerFatigue(now, reasonLabel, blinksCount) {
+      setBadge('state-fatigue', `🟡 ${reasonLabel}`, `Blinks: ${blinksCount}/30s • Take a break`);
+
+      if (now - lastFatigueAlert < 15000) return;
+      lastFatigueAlert = now;
+
+      showSafetyBanner({
+        icon: '🟡',
+        title: 'FATIGUE DETECTED',
+        subtitle: 'Fatigue detected. Please take a break. • ඔබට වෙහෙසකර බවක් පෙනේ. කරුණාකර මඳක් විවේක ගන්න.',
+        level: 'warn',
+        durationMs: 3800,
+      });
+
+      VoiceEngine.speakWarning(
+        'Fatigue detected. Please take a break.',
+        'ඔබට වෙහෙසකර බවක් පෙනේ. කරුණාකර මඳක් විවේක ගන්න.'
+      );
+    }
+
+    function triggerDistraction(now, reasonMeta) {
+      setBadge('state-distracted', '🟠 Eyes on Road', reasonMeta);
+
+      if (now - lastDistractionAlert < 10000) return;
+      lastDistractionAlert = now;
+
+      showSafetyBanner({
+        icon: '🟠',
+        title: 'KEEP EYES ON THE ROAD',
+        subtitle: 'Caution! Keep your eyes on the road. • අවධානයෙන්! කරුණාකර මාර්ගය දෙස බලන්න.',
+        level: 'warn',
+        durationMs: 3600,
+      });
+
+      VoiceEngine.speakWarning(
+        'Caution! Keep your eyes on the road.',
+        'අවධානයෙන්! කරුණාකර මාර්ගය දෙස බලන්න.'
+      );
+    }
+
+    function extractHeadPose(landmarks, matrixData) {
+      // 1. Landmark geometry ratios (coordinate-system invariant)
+      const nose = landmarks[1];
+      const leftEdge = landmarks[234];
+      const rightEdge = landmarks[454];
+      const forehead = landmarks[10];
+      const chin = landmarks[152];
+      const leftEyeOuter = landmarks[33];
+      const rightEyeOuter = landmarks[263];
+
+      let yawRatio = 0;
+      let pitchRatio = 0.3;
+
+      if (nose && leftEdge && rightEdge) {
+        const dL = Math.abs(nose.x - leftEdge.x);
+        const dR = Math.abs(rightEdge.x - nose.x);
+        yawRatio = (dL - dR) / Math.max(0.001, dL + dR);
+      }
+
+      if (nose && forehead && chin && leftEyeOuter && rightEyeOuter) {
+        const eyeMidY = (leftEyeOuter.y + rightEyeOuter.y) * 0.5;
+        const faceH = Math.max(0.01, Math.abs(chin.y - forehead.y));
+        pitchRatio = (nose.y - eyeMidY) / faceH;
+      }
+
+      // 2. Optional 4x4 facial transformation matrix Euler angles (degrees)
+      let matrixYawDeg = 0;
+      let matrixPitchDeg = 0;
+      if (matrixData && matrixData.length >= 16) {
+        // Column-major 4x4 rotation matrix
+        const r02 = matrixData[8];
+        const r22 = matrixData[10];
+        const r12 = matrixData[9];
+        matrixYawDeg = Math.atan2(r02, r22) * (180 / Math.PI);
+        matrixPitchDeg = Math.asin(clamp(-r12, -1, 1)) * (180 / Math.PI);
+      }
+
+      return { yawRatio, pitchRatio, matrixYawDeg, matrixPitchDeg };
+    }
+
+    function tickDriverAI() {
+      if (state.facingMode !== 'user' || !state.cameraActive || !state.safetyEnabled) return;
+      if (!faceLandmarker || dom.cameraVideo.readyState < 2 || dom.cameraVideo.videoWidth === 0) return;
+
+      const now = Date.now();
+      const tsMs = performance.now();
+      // MediaPipe detectForVideo requires strictly increasing timestamps
+      if (tsMs <= lastVideoTimeMs) return;
+      lastVideoTimeMs = tsMs;
+
+      let result;
+      try {
+        result = faceLandmarker.detectForVideo(dom.cameraVideo, tsMs);
+      } catch (_) {
+        return;
+      }
+
+      // Manage critical red border flash expiry
+      if (now >= criticalFlashUntil) {
+        dom.driverAlertBorder.classList.add('hidden');
+      }
+
+      const landmarks = result?.faceLandmarks?.[0];
+      const blendshapes = result?.faceBlendshapes?.[0]?.categories;
+      const matrixData = result?.facialTransformationMatrixes?.[0]?.data;
+
+      if (!landmarks || !blendshapes) {
+        if (!noFaceSince) noFaceSince = now;
+        if (now - noFaceSince > 2200) {
+          setBadge('state-loading', '⚪ Face Not Detected', 'Center face in front camera view');
+        }
+        eyesClosedSince = null;
+        yawnSince = null;
+        return;
+      }
+      noFaceSince = null;
+
+      // Map blendshapes by name
+      const bs = Object.create(null);
+      for (let i = 0; i < blendshapes.length; i++) {
+        bs[blendshapes[i].categoryName] = blendshapes[i].score;
+      }
+
+      const eyeBlinkLeft = bs.eyeBlinkLeft || 0;
+      const eyeBlinkRight = bs.eyeBlinkRight || 0;
+      const jawOpen = bs.jawOpen || 0;
+
+      // --- 1. Eyes Closed (Microsleep > 1.5s) ---
+      const bothEyesClosed = eyeBlinkLeft > EYES_CLOSED_THRESH && eyeBlinkRight > EYES_CLOSED_THRESH;
+      let microsleepActive = false;
+
+      if (bothEyesClosed) {
+        if (!eyesClosedSince) eyesClosedSince = now;
+        if (now - eyesClosedSince > EYES_CLOSED_HOLD_MS) {
+          microsleepActive = true;
+          triggerMicrosleep(now);
+        }
+      } else {
+        eyesClosedSince = null;
+      }
+
+      // --- 2. Rolling 30s Blink Counter & Prolonged Yawning (Fatigue) ---
+      const avgBlink = (eyeBlinkLeft + eyeBlinkRight) * 0.5;
+      if (avgBlink > 0.52 && !wasBlinking) {
+        wasBlinking = true;
+        blinkStartAt = now;
+      } else if (avgBlink < 0.34 && wasBlinking) {
+        wasBlinking = false;
+        const blinkDur = now - blinkStartAt;
+        if (blinkDur >= 50 && blinkDur <= 1200) {
+          blinkTimestamps.push(now);
+        }
+      }
+      while (blinkTimestamps.length && now - blinkTimestamps[0] > BLINK_WINDOW_MS) {
+        blinkTimestamps.shift();
+      }
+      const blinks30s = blinkTimestamps.length;
+
+      let yawnActive = false;
+      if (jawOpen > YAWN_THRESH) {
+        if (!yawnSince) yawnSince = now;
+        if (now - yawnSince > YAWN_HOLD_MS) {
+          yawnActive = true;
+        }
+      } else {
+        yawnSince = null;
+      }
+
+      const frequentBlinking = blinks30s > BLINK_LIMIT_30S;
+
+      // --- 3. Head Pose Distraction (Looking Away / Head Nodding > 2.5s) & Erratic Movement ---
+      const pose = extractHeadPose(landmarks, matrixData);
+      if (neutralPitch === null) {
+        neutralPitch = pose.pitchRatio;
+      } else if (Math.abs(pose.yawRatio) < 0.16 && Math.abs(pose.pitchRatio - neutralPitch) < 0.08) {
+        // Gently adapt neutral posture when driver is looking forward
+        neutralPitch = neutralPitch * 0.96 + pose.pitchRatio * 0.04;
+      }
+
+      const pitchDrop = pose.pitchRatio - neutralPitch;
+      const lookingAway = Math.abs(pose.yawRatio) > 0.35 || Math.abs(pose.matrixYawDeg) > 28;
+      const noddingDown = pitchDrop > 0.11 || pose.matrixPitchDeg < -22;
+
+      let distractedSustained = false;
+      if (lookingAway || noddingDown) {
+        if (!distractedSince) distractedSince = now;
+        if (now - distractedSince > DISTRACT_HOLD_MS) {
+          distractedSustained = true;
+        }
+      } else {
+        distractedSince = null;
+      }
+
+      // Track erratic rapid head movements over rolling 3s window
+      headMotionHistory.push({ t: now, yaw: pose.yawRatio, pitch: pose.pitchRatio });
+      while (headMotionHistory.length && now - headMotionHistory[0].t > 3000) {
+        headMotionHistory.shift();
+      }
+
+      let erraticHead = false;
+      if (headMotionHistory.length >= 10) {
+        let totalSwing = 0;
+        let reversals = 0;
+        let prevDeltaSign = 0;
+        for (let i = 1; i < headMotionHistory.length; i++) {
+          const dy = headMotionHistory[i].yaw - headMotionHistory[i - 1].yaw;
+          const dp = headMotionHistory[i].pitch - headMotionHistory[i - 1].pitch;
+          const stepMag = Math.abs(dy) + Math.abs(dp);
+          totalSwing += stepMag;
+          if (Math.abs(dy) > 0.065) {
+            const sign = dy > 0 ? 1 : -1;
+            if (prevDeltaSign !== 0 && sign !== prevDeltaSign) reversals++;
+            prevDeltaSign = sign;
+          }
+        }
+        if (totalSwing > 1.75 && reversals >= 4) {
+          erraticHead = true;
+          headMotionHistory = [];
+        }
+      }
+
+      // --- Priority Badge & Voice Dispatch ---
+      if (microsleepActive) {
+        return; // Already handled with Priority 1 critical state
+      }
+
+      if (distractedSustained || erraticHead) {
+        const reason = erraticHead
+          ? 'Erratic head movement detected'
+          : noddingDown
+            ? 'Head nodding detected (> 2.5s)'
+            : 'Looking away from road (> 2.5s)';
+        triggerDistraction(now, reason);
+        return;
+      }
+
+      if (yawnActive || frequentBlinking) {
+        const label = yawnActive ? 'Fatigue / Yawning' : 'Fatigue / Frequent Blinking';
+        triggerFatigue(now, label, blinks30s);
+        return;
+      }
+
+      setBadge('state-alert', '🟢 Driver Alert', `Blinks: ${blinks30s}/30s • AI Active`);
+    }
+
+    function stopLoop() {
+      if (detectTimer) {
+        clearInterval(detectTimer);
+        detectTimer = null;
+      }
+      dom.driverAlertBorder.classList.add('hidden');
+    }
+
+    async function syncMode() {
+      const isDriverMode = state.facingMode === 'user';
+      dom.driverStatusBadge.classList.toggle('hidden', !isDriverMode);
+
+      if (!isDriverMode) {
+        stopLoop();
+        resetTrackers();
+        return;
+      }
+
+      if (!state.safetyEnabled) {
+        stopLoop();
+        setBadge('state-loading', '⏸️ Driver AI Paused', 'Enable Safety On to monitor driver');
+        return;
+      }
+
+      if (!state.cameraActive) {
+        stopLoop();
+        setBadge('state-loading', '📷 Enable Front Camera', 'Tap Enable Camera to start Driver AI');
+        return;
+      }
+
+      resetTrackers();
+      const loaded = await ensureModelLoaded();
+      if (!loaded || state.facingMode !== 'user' || !state.cameraActive) return;
+
+      if (!detectTimer) {
+        detectTimer = setInterval(tickDriverAI, DETECT_INTERVAL_MS);
+      }
+    }
+
+    return { syncMode, resetTrackers };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 8: Live Side Mini-Map (Leaflet.js + Keyless Dark OSM + Heading-Up)
      ------------------------------------------------------------------------ */
   const MiniMapEngine = (() => {
     let map = null;
@@ -1933,8 +2347,6 @@
     let curveLayer = null;
     let pinLayer = null;
     let trailCoords = [];
-    let cartoTileErrors = 0;
-    let usingOsmFallback = false;
     let activeTileLayer = null;
     let continuousHeading = 0;
     let lastRawHeading = null;
@@ -1966,32 +2378,12 @@
       });
     }
 
-    function attachCartoTiles() {
+    /**
+     * 100% keyless OpenStreetMap Standard Tiles styled in Dark Mode via
+     * CSS filter strictly on .leaflet-tile-pane (never needs an API key).
+     */
+    function attachKeylessOsmTiles() {
       if (!map) return;
-      if (activeTileLayer) map.removeLayer(activeTileLayer);
-      usingOsmFallback = false;
-      cartoTileErrors = 0;
-
-      const carto = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-        subdomains: 'abcd',
-        maxZoom: 19,
-        attribution: '&copy; OSM &copy; CARTO',
-      });
-
-      carto.on('tileerror', () => {
-        cartoTileErrors++;
-        if (cartoTileErrors >= 4 && !usingOsmFallback) {
-          attachOsmFallbackTiles();
-        }
-      });
-
-      carto.addTo(map);
-      activeTileLayer = carto;
-    }
-
-    function attachOsmFallbackTiles() {
-      if (!map || usingOsmFallback) return;
-      usingOsmFallback = true;
       if (activeTileLayer) map.removeLayer(activeTileLayer);
 
       let osmErrors = 0;
@@ -2001,11 +2393,12 @@
       });
       osm.on('tileerror', () => {
         osmErrors++;
-        if (osmErrors >= 5) {
+        if (osmErrors >= 6) {
           dom.mapOfflineNotice.classList.remove('hidden');
         }
       });
       osm.on('tileload', () => {
+        osmErrors = 0;
         dom.mapOfflineNotice.classList.add('hidden');
       });
       osm.addTo(map);
@@ -2029,7 +2422,7 @@
         boxZoom: false,
       });
 
-      attachCartoTiles();
+      attachKeylessOsmTiles();
 
       breadcrumbLine = L.polyline([], {
         color: '#00e5ff',
@@ -2060,26 +2453,36 @@
       applyRotation(state.headingDeg);
     }
 
+    /**
+     * Heading-Up rotation:
+     *   Rotates the map viewport by -carHeading degrees (counter-clockwise as
+     *   carHeading increases clockwise on a Right turn), so upcoming right bends
+     *   always bend Right on screen and left bends always bend Left.
+     *   Counter-rotates markers by +carHeading so all icons & turn arrows stay upright.
+     */
     function applyRotation(headingDeg) {
+      const normH = normalizeDeg(headingDeg);
       if (lastRawHeading === null) {
-        continuousHeading = headingDeg;
+        continuousHeading = normH;
       } else {
-        const delta = angleDiff(headingDeg, lastRawHeading);
+        const delta = angleDiff(normH, lastRawHeading);
         continuousHeading += delta;
       }
-      lastRawHeading = headingDeg;
+      lastRawHeading = normH;
 
       const headingUp = state.settings.mapHeadingUp;
       if (headingUp) {
         dom.miniMapViewport.style.transform = `rotate(${-continuousHeading.toFixed(1)}deg)`;
+        dom.miniMapDock.style.setProperty('--map-counter-rot', `${continuousHeading.toFixed(1)}deg`);
       } else {
         dom.miniMapViewport.style.transform = 'rotate(0deg)';
+        dom.miniMapDock.style.setProperty('--map-counter-rot', '0deg');
       }
 
       const arrowEl = document.getElementById('vehArrowWrap');
       if (arrowEl) {
-        // Rotating marker by +continuousHeading cancels the viewport's -continuousHeading in Heading-Up
-        // (keeping arrow pointing straight UP), and points true compass bearing in North-Up!
+        // In Heading-Up: (-continuousHeading) + (+continuousHeading) = 0° (straight UP)
+        // In North-Up  : 0° + (+continuousHeading) = true compass bearing
         arrowEl.style.transform = `rotate(${continuousHeading.toFixed(1)}deg)`;
       }
     }
@@ -2156,7 +2559,7 @@
       if (!curveLayer || typeof L === 'undefined') return;
       curveLayer.clearLayers();
       (curves || []).slice(0, 20).forEach((c) => {
-        const arrow = c.direction === 'left' ? '↩' : '↪';
+        const arrow = c.direction === 'left' ? '↰' : '↱';
         L.marker([c.lat, c.lon], { icon: createBadgeIcon('ld-marker-curve', arrow), zIndexOffset: 350 })
           .bindTooltip(`Sharp ${c.direction || ''} Curve (${Math.round(c.angleDeg)}°)`, { direction: 'top', offset: [0, -8] })
           .addTo(curveLayer);
@@ -2412,7 +2815,7 @@
       state.activeCurveUntil = now + 4200;
 
       const dirUpper = side === 'left' ? 'LEFT' : 'RIGHT';
-      const icon = side === 'left' ? '↩️' : '↪️';
+      const icon = side === 'left' ? '↰' : '↱';
       const angleTag = curve?.angleDeg ? ` ${Math.round(curve.angleDeg)}°` : '';
 
       AudioAlert.playCriticalChime();
@@ -2466,17 +2869,21 @@
           const brgToCurve = computeBearing(lat, lon, curve.lat, curve.lon);
           if (Math.abs(angleDiff(brgToCurve, headingDeg)) > 60) continue;
 
-          // Match road traversal direction to identify Left vs Right curve accurately
+          // Match road traversal direction and compute relative outgoing turn strictly via
+          // diff = ((targetBearing - carHeading + 540) % 360) - 180 (+ = RIGHT, - = LEFT)
           let curveSide = curve.direction;
           if (curve.bIn != null && curve.bOut != null) {
             const alignForward = Math.abs(angleDiff(curve.bIn, headingDeg));
-            const reverseIncoming = (curve.bOut + 180) % 360;
+            const reverseIncoming = normalizeDeg(curve.bOut + 180);
             const alignReverse = Math.abs(angleDiff(reverseIncoming, headingDeg));
 
-            if (alignForward <= 65) {
-              curveSide = curve.turnSigned > 0 ? 'right' : 'left';
+            if (alignForward <= 65 && alignForward <= alignReverse) {
+              const relTurn = angleDiff(curve.bOut, headingDeg);
+              curveSide = relTurn >= 0 ? 'right' : 'left';
             } else if (alignReverse <= 65) {
-              curveSide = curve.turnSigned > 0 ? 'left' : 'right';
+              const reverseOutgoing = normalizeDeg(curve.bIn + 180);
+              const relTurn = angleDiff(reverseOutgoing, headingDeg);
+              curveSide = relTurn >= 0 ? 'right' : 'left';
             } else {
               continue; // Curve belongs to a cross street, not our path
             }
@@ -3395,9 +3802,12 @@ out geom 35;
       RoadHazardEngine.triggerRailwayAlert(MOCK_RAILWAYS[0], 185);
     }
 
+    let manualCurveCursor = 0;
     function triggerSimulatedCurve() {
-      const c = MOCK_CURVES[0];
-      RoadHazardEngine.triggerSharpCurveAlert(c, c.direction || 'left', 165);
+      const c = MOCK_CURVES[manualCurveCursor % MOCK_CURVES.length];
+      manualCurveCursor++;
+      const dir = c.turnSigned >= 0 ? 'right' : 'left';
+      RoadHazardEngine.triggerSharpCurveAlert(c, dir, 165);
     }
 
     function triggerSimulatedDrift() {
@@ -3748,6 +4158,7 @@ out geom 35;
 
         VisionEngine.resetBaselines();
         updateCameraModeUI();
+        DriverMonitorAI.syncMode();
         WakeLockManager.request();
         TourGuideEngine.startGPS();
         return true;
@@ -3765,6 +4176,7 @@ out geom 35;
       }
       state.cameraActive = false;
       dom.cameraVideo.srcObject = null;
+      DriverMonitorAI.syncMode();
     }
 
     function updateCameraModeUI() {
@@ -3786,6 +4198,7 @@ out geom 35;
         await startCamera(nextFacing);
         if (wasRecording) DashcamRecorder.start();
       } else {
+        DriverMonitorAI.syncMode();
         showToast(
           nextFacing === 'user'
             ? 'Switched to Driver Monitor Mode (Front Camera)'
@@ -3838,7 +4251,7 @@ out geom 35;
   function bindEvents() {
     // Initial overlay buttons
     dom.btnInitCamera.addEventListener('click', () => {
-      CameraController.startCamera('environment');
+      CameraController.startCamera(state.facingMode);
     });
 
     dom.btnQuickDemo.addEventListener('click', () => {
@@ -4085,6 +4498,7 @@ out geom 35;
       dom.btnSafety.setAttribute('aria-pressed', String(state.safetyEnabled));
       dom.btnSafety.querySelector('.dock-label').textContent = state.safetyEnabled ? 'Safety On' : 'Safety Off';
       VisionEngine.resetBaselines();
+      DriverMonitorAI.syncMode();
       showToast(state.safetyEnabled ? 'AI Vision & Road Hazards Enabled' : 'Safety Alerts Paused', 3, 2400);
     });
 
