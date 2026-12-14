@@ -2,7 +2,7 @@
    LankaDrive AI — Service Worker (GitHub Pages Relative Path Safe)
    ========================================================================== */
 
-const CACHE_NAME = 'lankadrive-ai-v1';
+const CACHE_NAME = 'lankadrive-ai-v2';
 const APP_SHELL = [
   './',
   './index.html',

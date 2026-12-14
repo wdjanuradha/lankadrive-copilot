@@ -1,12 +1,19 @@
 /* ==========================================================================
-   LankaDrive AI — Smart Dashcam & Co-Pilot
-   Pure Vanilla JS PWA — Zero Build Step
+   LankaDrive AI — Smart Dashcam & Co-Pilot (v2)
+   Pure Vanilla JS PWA — Zero Build Step — GitHub Pages Ready
    Modules:
-     1. IndexedDB 3-Minute Loop Dashcam (MediaRecorder API)
-     2. Lightweight 4 FPS Canvas Vision Safety Engine + Driver Monitor
-     3. Real-Time GPS & OpenStreetMap Overpass Left/Right Tour Guide
-     4. Bilingual Priority Voice Engine (Sinhala si-LK & English en-US)
-     5. Screen Wake Lock, Lane Calibration & Indoor Demo Drive Simulator
+     1. Screen Wake Lock Manager & Web Audio Chime Synthesizer
+     2. IndexedDB Loop & Impact-Locked Clip Store
+     3. Watermarked Canvas Compositor & 3-Minute Loop Dashcam (MediaRecorder)
+     4. Auto-Impact / Hard-Braking Lock Detector (DeviceMotionEvent + iOS Permission)
+     5. 3-Tier Strict Priority Bilingual Voice Engine (P1 Critical / P2 Warning / P3 Info)
+     6. Lightweight 4 FPS Canvas Vision Safety Engine + Driver Monitor
+     7. HUD Overlay Canvas Renderer
+     8. Live Side Mini-Map (Leaflet.js + CARTO Dark Matter + Heading-Up Navigation)
+     9. Sri Lanka Road Hazards (Railway, School Zone, Sharp Curve Geometry & Speed Limit)
+    10. Wikipedia REST Audio Facts, Custom "My Pins" & Trip Logger + GPX Exporter
+    11. Real-Time GPS & OpenStreetMap Overpass Tour Guide
+    12. Upgraded Curved-Route Demo Drive Simulator & Camera Controller
    ========================================================================== */
 
 (() => {
@@ -15,23 +22,42 @@
   /* ------------------------------------------------------------------------
      Constants & Configuration
      ------------------------------------------------------------------------ */
-  const LOOP_DURATION_MS = 180000;        // 3 minutes per loop chunk
-  const MAX_LOOP_CLIPS = 3;               // Auto-keep latest 3 clips
-  const VISION_INTERVAL_MS = 250;         // Strictly 4 FPS to avoid overheating
+  const LOOP_DURATION_MS = 180000;          // 3 minutes per loop chunk
+  const MAX_LOOP_CLIPS = 3;                 // Auto-keep latest 3 unlocked loop clips
+  const MAX_LOCKED_CLIPS = 6;               // Protect up to 6 impact-locked clips
+  const VISION_INTERVAL_MS = 250;           // Strictly 4 FPS to avoid overheating
   const OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
-  const OVERPASS_RADIUS_M = 400;          // 400m POI search radius
-  const OVERPASS_MIN_MOVE_M = 250;        // Re-query after 250m movement
-  const OVERPASS_MIN_INTERVAL_MS = 30000; // Minimum 30s between Overpass fetches
-  const POI_ALERT_DISTANCE_M = 150;       // Trigger alert within 150m
-  const POI_COOLDOWN_MS = 600000;         // 10-minute cooldown per place
-  const LANE_DRIFT_MIN_SPEED_KMH = 30;    // Active when speed > 30 km/h
+  const OVERPASS_RADIUS_M = 400;            // 400m search radius for POIs, rails, schools & ways
+  const OVERPASS_MIN_MOVE_M = 220;          // Re-query after 220m movement
+  const OVERPASS_MIN_INTERVAL_MS = 30000;   // Minimum 30s between Overpass fetches
+  const POI_ALERT_DISTANCE_M = 150;         // Trigger POI alert within 150m
+  const HAZARD_ALERT_DISTANCE_M = 200;      // Trigger Railway / School / Curve / Pin alert within 200m
+  const SHARP_CURVE_ANGLE_DEG = 45;         // Minimum bend angle for Sharp Curve warning
+  const SPEED_ALERT_COOLDOWN_MS = 15000;    // 15-second cooldown for speed limit alert
+  const POI_COOLDOWN_MS = 600000;           // 10-minute cooldown per place
+  const HAZARD_COOLDOWN_MS = 180000;        // 3-minute cooldown per railway/school/curve
+  const PIN_COOLDOWN_MS = 300000;           // 5-minute cooldown per saved pin
+  const LANE_DRIFT_MIN_SPEED_KMH = 30;      // Active when speed > 30 km/h
+
   const CALIB_STORAGE_KEY = 'lankadrive_lane_calib_v1';
+  const SETTINGS_STORAGE_KEY = 'lankadrive_settings_v2';
+  const PINS_STORAGE_KEY = 'lankadrive_my_pins_v1';
 
   const DEFAULT_CALIB = {
     horizonPct: 56,
     widthPct: 68,
     offsetPct: 0,
     sensitivity: 2, // 1 = Low, 2 = Med, 3 = High
+  };
+
+  const DEFAULT_SETTINGS = {
+    speedLimitKmh: 60,
+    speedAlertEnabled: true,
+    wikiFactsEnabled: true,
+    impactLockEnabled: true,
+    fuelEconomyKmL: 12,
+    fuelPriceLkr: 340,
+    mapHeadingUp: true,
   };
 
   /* ------------------------------------------------------------------------
@@ -46,6 +72,7 @@
     tourGuideEnabled: true,
     muted: false,
     darkHudMode: false,
+    mirrorHudMode: false,
     demoMode: false,
     langMode: 'both', // 'both' | 'si' | 'en'
 
@@ -56,15 +83,19 @@
     headingDeg: 0,
     gpsAccuracy: null,
     gpsStatus: 'searching', // 'searching' | 'live' | 'demo' | 'error'
+    isOverspeed: false,
 
-    // Lane Calibration
-    calib: loadCalibration(),
+    // Persisted Config
+    calib: loadJsonStorage(CALIB_STORAGE_KEY, DEFAULT_CALIB),
+    settings: loadJsonStorage(SETTINGS_STORAGE_KEY, DEFAULT_SETTINGS),
 
     // Active Visual Alert States (for HUD Canvas rendering)
     activeHazardUntil: 0,
     activeLaneDriftSide: null, // 'left' | 'right' | null
     activeLaneDriftUntil: 0,
     activeDrowsyUntil: 0,
+    activeCurveSide: null, // 'left' | 'right' | null
+    activeCurveUntil: 0,
     visionDebug: {
       centerMotion: 0,
       leftEdgeDelta: 0,
@@ -86,24 +117,42 @@
     initStatusMsg: document.getElementById('initStatusMsg'),
 
     // Top bar
+    speedCluster: document.getElementById('speedCluster'),
     speedValue: document.getElementById('speedValue'),
     headingBadge: document.getElementById('headingBadge'),
+    speedLimitBadge: document.getElementById('speedLimitBadge'),
+    speedLimitVal: document.getElementById('speedLimitVal'),
     btnClipsDrawer: document.getElementById('btnClipsDrawer'),
     recTimer: document.getElementById('recTimer'),
     clipCountBadge: document.getElementById('clipCountBadge'),
     gpsPill: document.getElementById('gpsPill'),
     gpsStatusText: document.getElementById('gpsStatusText'),
+    btnTripPanel: document.getElementById('btnTripPanel'),
+    tripMiniDist: document.getElementById('tripMiniDist'),
     wakeLockBadge: document.getElementById('wakeLockBadge'),
     btnCameraMode: document.getElementById('btnCameraMode'),
     cameraModeIcon: document.getElementById('cameraModeIcon'),
     cameraModeLabel: document.getElementById('cameraModeLabel'),
     btnCalibrate: document.getElementById('btnCalibrate'),
+    btnMirrorHud: document.getElementById('btnMirrorHud'),
     btnLanguage: document.getElementById('btnLanguage'),
     langLabel: document.getElementById('langLabel'),
     btnDarkHud: document.getElementById('btnDarkHud'),
     darkHudIcon: document.getElementById('darkHudIcon'),
+    btnSettings: document.getElementById('btnSettings'),
 
-    // Banners & Cards
+    // Mini-Map
+    miniMapDock: document.getElementById('miniMapDock'),
+    mapModeTag: document.getElementById('mapModeTag'),
+    btnMapOrientation: document.getElementById('btnMapOrientation'),
+    btnMapExpand: document.getElementById('btnMapExpand'),
+    btnMapToggle: document.getElementById('btnMapToggle'),
+    miniMapViewport: document.getElementById('miniMapViewport'),
+    miniMap: document.getElementById('miniMap'),
+    mapOfflineNotice: document.getElementById('mapOfflineNotice'),
+    btnMapRestore: document.getElementById('btnMapRestore'),
+
+    // Banners & POI Cards
     safetyBanner: document.getElementById('safetyBanner'),
     safetyIcon: document.getElementById('safetyIcon'),
     safetyTitle: document.getElementById('safetyTitle'),
@@ -114,6 +163,7 @@
     poiLeftName: document.getElementById('poiLeftName'),
     poiLeftMeta: document.getElementById('poiLeftMeta'),
     poiLeftSi: document.getElementById('poiLeftSi'),
+    poiLeftWiki: document.getElementById('poiLeftWiki'),
     poiLeftProgress: document.getElementById('poiLeftProgress'),
 
     poiRightCard: document.getElementById('poiRightCard'),
@@ -121,13 +171,21 @@
     poiRightName: document.getElementById('poiRightName'),
     poiRightMeta: document.getElementById('poiRightMeta'),
     poiRightSi: document.getElementById('poiRightSi'),
+    poiRightWiki: document.getElementById('poiRightWiki'),
     poiRightProgress: document.getElementById('poiRightProgress'),
 
     poiAheadCard: document.getElementById('poiAheadCard'),
     poiAheadIcon: document.getElementById('poiAheadIcon'),
     poiAheadName: document.getElementById('poiAheadName'),
     poiAheadMeta: document.getElementById('poiAheadMeta'),
+    poiAheadWiki: document.getElementById('poiAheadWiki'),
     poiAheadProgress: document.getElementById('poiAheadProgress'),
+
+    // Pin Spot HUD
+    btnPinSpot: document.getElementById('btnPinSpot'),
+    pinPopover: document.getElementById('pinPopover'),
+    btnClosePinPop: document.getElementById('btnClosePinPop'),
+    pinNoteInput: document.getElementById('pinNoteInput'),
 
     voiceToast: document.getElementById('voiceToast'),
     voicePriorityDot: document.getElementById('voicePriorityDot'),
@@ -137,11 +195,15 @@
     demoToolbar: document.getElementById('demoToolbar'),
     demoCoords: document.getElementById('demoCoords'),
     btnDemoHazard: document.getElementById('btnDemoHazard'),
+    btnDemoRail: document.getElementById('btnDemoRail'),
+    btnDemoCurve: document.getElementById('btnDemoCurve'),
     btnDemoDrift: document.getElementById('btnDemoDrift'),
+    btnDemoSpeed: document.getElementById('btnDemoSpeed'),
     btnDemoPoi: document.getElementById('btnDemoPoi'),
     demoSpeedSlider: document.getElementById('demoSpeedSlider'),
+    demoSpeedReadout: document.getElementById('demoSpeedReadout'),
 
-    // Panels
+    // Calibration Panel
     calibrationPanel: document.getElementById('calibrationPanel'),
     btnCloseCalib: document.getElementById('btnCloseCalib'),
     calibHorizon: document.getElementById('calibHorizon'),
@@ -154,9 +216,40 @@
     calibSensitivityVal: document.getElementById('calibSensitivityVal'),
     btnResetCalib: document.getElementById('btnResetCalib'),
 
+    // Clips Modal
     clipsModal: document.getElementById('clipsModal'),
     btnCloseClips: document.getElementById('btnCloseClips'),
     clipsList: document.getElementById('clipsList'),
+
+    // Trip Modal
+    tripModal: document.getElementById('tripModal'),
+    btnCloseTrip: document.getElementById('btnCloseTrip'),
+    tripDistanceVal: document.getElementById('tripDistanceVal'),
+    tripElapsedVal: document.getElementById('tripElapsedVal'),
+    tripAvgSpeedVal: document.getElementById('tripAvgSpeedVal'),
+    tripFuelVal: document.getElementById('tripFuelVal'),
+    tripCostVal: document.getElementById('tripCostVal'),
+    tripPointsVal: document.getElementById('tripPointsVal'),
+    tripFuelMeta: document.getElementById('tripFuelMeta'),
+    btnDownloadGpx: document.getElementById('btnDownloadGpx'),
+    btnResetTrip: document.getElementById('btnResetTrip'),
+
+    // Settings Modal
+    settingsModal: document.getElementById('settingsModal'),
+    btnCloseSettings: document.getElementById('btnCloseSettings'),
+    settingSpeedAlertEnabled: document.getElementById('settingSpeedAlertEnabled'),
+    speedPresetChips: document.getElementById('speedPresetChips'),
+    settingSpeedLimit: document.getElementById('settingSpeedLimit'),
+    settingWikiEnabled: document.getElementById('settingWikiEnabled'),
+    settingImpactEnabled: document.getElementById('settingImpactEnabled'),
+    motionStatusText: document.getElementById('motionStatusText'),
+    btnEnableMotion: document.getElementById('btnEnableMotion'),
+    btnTestImpact: document.getElementById('btnTestImpact'),
+    settingFuelEconomy: document.getElementById('settingFuelEconomy'),
+    settingFuelPrice: document.getElementById('settingFuelPrice'),
+    savedPinsCount: document.getElementById('savedPinsCount'),
+    myPinsList: document.getElementById('myPinsList'),
+    btnOpenTripFromSettings: document.getElementById('btnOpenTripFromSettings'),
 
     // Placeholder & Bottom Dock
     btnInitCamera: document.getElementById('btnInitCamera'),
@@ -174,14 +267,14 @@
   /* ------------------------------------------------------------------------
      Utility Helpers
      ------------------------------------------------------------------------ */
-  function loadCalibration() {
+  function loadJsonStorage(key, defaults) {
     try {
-      const raw = localStorage.getItem(CALIB_STORAGE_KEY);
+      const raw = localStorage.getItem(key);
       if (raw) {
-        return { ...DEFAULT_CALIB, ...JSON.parse(raw) };
+        return { ...defaults, ...JSON.parse(raw) };
       }
     } catch (_) { /* ignore */ }
-    return { ...DEFAULT_CALIB };
+    return { ...defaults };
   }
 
   function saveCalibration() {
@@ -190,8 +283,23 @@
     } catch (_) { /* ignore */ }
   }
 
+  function saveSettings() {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(state.settings));
+    } catch (_) { /* ignore */ }
+  }
+
   function clamp(val, min, max) {
     return Math.max(min, Math.min(max, val));
+  }
+
+  function escapeXml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
   }
 
   function formatDuration(sec) {
@@ -199,6 +307,22 @@
     const mm = String(Math.floor(s / 60)).padStart(2, '0');
     const ss = String(s % 60).padStart(2, '0');
     return `${mm}:${ss}`;
+  }
+
+  function formatElapsedHMS(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+    const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function formatWatermarkDate(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return (
+      `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+      `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    );
   }
 
   function formatTimestampFilename(date = new Date()) {
@@ -219,6 +343,10 @@
     const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
     const idx = Math.round((((deg % 360) + 360) % 360) / 45) % 8;
     return dirs[idx];
+  }
+
+  function angleDiff(a, b) {
+    return ((a - b + 540) % 360) - 180;
   }
 
   /**
@@ -259,7 +387,7 @@
    *   RIGHT : 15° to 135°
    */
   function classifyRelativeDirection(poiBearing, carHeading) {
-    const diff = (poiBearing - carHeading + 540) % 360 - 180;
+    const diff = angleDiff(poiBearing, carHeading);
     if (diff >= -135 && diff < -15) return { side: 'left', diff };
     if (diff > 15 && diff <= 135) return { side: 'right', diff };
     if (diff >= -15 && diff <= 15) return { side: 'ahead', diff };
@@ -267,12 +395,13 @@
   }
 
   /* ------------------------------------------------------------------------
-     UI Toast & Banner Helpers
+     UI Toast, Banner & Modal Helpers
      ------------------------------------------------------------------------ */
   let toastTimer = null;
-  function showToast(text, priority = 2, durationMs = 4200) {
+  function showToast(text, priority = 3, durationMs = 4200) {
     dom.voiceToastText.textContent = text;
-    dom.voicePriorityDot.classList.toggle('priority-1', priority === 1);
+    dom.voicePriorityDot.classList.remove('priority-1', 'priority-2', 'priority-3');
+    dom.voicePriorityDot.classList.add(`priority-${clamp(priority, 1, 3)}`);
     dom.voiceToast.classList.remove('hidden');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
@@ -281,7 +410,7 @@
   }
 
   let safetyBannerTimer = null;
-  function showSafetyBanner({ icon, title, subtitle, level = 'danger', durationMs = 3600 }) {
+  function showSafetyBanner({ icon, title, subtitle, level = 'danger', durationMs = 3800 }) {
     dom.safetyIcon.textContent = icon;
     dom.safetyTitle.textContent = title;
     dom.safetySubtitle.textContent = subtitle;
@@ -293,8 +422,17 @@
     }, durationMs);
   }
 
+  function closeAllModals(exceptEl = null) {
+    const modals = [dom.calibrationPanel, dom.clipsModal, dom.tripModal, dom.settingsModal, dom.pinPopover];
+    modals.forEach((m) => {
+      if (m && m !== exceptEl) m.classList.add('hidden');
+    });
+    if (exceptEl !== dom.calibrationPanel) dom.btnCalibrate.classList.remove('active');
+    if (exceptEl !== dom.settingsModal) dom.btnSettings.classList.remove('active');
+  }
+
   /* ------------------------------------------------------------------------
-     Module 1: Screen Wake Lock Manager
+     Module 1: Screen Wake Lock Manager & Web Audio Chime Synthesizer
      ------------------------------------------------------------------------ */
   const WakeLockManager = (() => {
     let sentinel = null;
@@ -309,9 +447,7 @@
           sentinel = null;
           dom.wakeLockBadge.classList.add('hidden');
         });
-      } catch (_) {
-        // Wake lock can fail if page not visible or unsupported
-      }
+      } catch (_) { /* ignore */ }
     }
 
     document.addEventListener('visibilitychange', () => {
@@ -323,8 +459,66 @@
     return { request };
   })();
 
+  const AudioAlert = (() => {
+    let ctx = null;
+
+    function getContext() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!ctx) {
+        try {
+          ctx = new AudioCtx();
+        } catch (_) {
+          return null;
+        }
+      }
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      return ctx;
+    }
+
+    function playTone(freq, startOffsetSec, durationSec, type = 'sine', gainVal = 0.16) {
+      if (state.muted) return;
+      const audio = getContext();
+      if (!audio) return;
+      try {
+        const now = audio.currentTime + startOffsetSec;
+        const osc = audio.createOscillator();
+        const gain = audio.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, now);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.exponentialRampToValueAtTime(gainVal, now + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + durationSec);
+        osc.connect(gain);
+        gain.connect(audio.destination);
+        osc.start(now);
+        osc.stop(now + durationSec + 0.02);
+      } catch (_) { /* ignore */ }
+    }
+
+    function playSpeedChime() {
+      playTone(880, 0, 0.14, 'triangle', 0.18);
+      playTone(660, 0.16, 0.18, 'triangle', 0.18);
+    }
+
+    function playCriticalChime() {
+      playTone(960, 0, 0.12, 'sawtooth', 0.12);
+      playTone(960, 0.16, 0.12, 'sawtooth', 0.12);
+    }
+
+    function playImpactChime() {
+      playTone(520, 0, 0.12, 'square', 0.14);
+      playTone(780, 0.14, 0.12, 'square', 0.14);
+      playTone(1040, 0.28, 0.22, 'square', 0.16);
+    }
+
+    return { playSpeedChime, playCriticalChime, playImpactChime };
+  })();
+
   /* ------------------------------------------------------------------------
-     Module 2: IndexedDB 3-Clip Loop Store
+     Module 2: IndexedDB 3-Clip Loop + Impact-Locked Clip Store
      ------------------------------------------------------------------------ */
   const ClipStore = (() => {
     const DB_NAME = 'LankaDriveDB';
@@ -351,25 +545,34 @@
     }
 
     async function saveClip(clipRecord) {
+      const record = { locked: false, lockReason: '', ...clipRecord };
       const db = await openDB();
       if (!db) {
-        memoryFallback.unshift({ ...clipRecord, id: Date.now() });
-        memoryFallback = memoryFallback.slice(0, MAX_LOOP_CLIPS);
+        memoryFallback.unshift({ ...record, id: Date.now() });
+        const unlocked = memoryFallback.filter((c) => !c.locked).slice(0, MAX_LOOP_CLIPS);
+        const locked = memoryFallback.filter((c) => c.locked).slice(0, MAX_LOCKED_CLIPS);
+        memoryFallback = [...locked, ...unlocked].sort((a, b) => b.createdAt - a.createdAt);
         await refreshClipsUI();
         return;
       }
 
       await new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).add(clipRecord);
+        tx.objectStore(STORE_NAME).add(record);
         tx.oncomplete = resolve;
         tx.onerror = reject;
       });
 
-      // Prune to latest MAX_LOOP_CLIPS (3)
+      // Prune unlocked loop clips to MAX_LOOP_CLIPS (3), while protecting locked clips
       const all = await getClips();
-      if (all.length > MAX_LOOP_CLIPS) {
-        const toDelete = all.slice(MAX_LOOP_CLIPS);
+      const unlocked = all.filter((c) => !c.locked);
+      const locked = all.filter((c) => c.locked);
+      const toDelete = [
+        ...unlocked.slice(MAX_LOOP_CLIPS),
+        ...locked.slice(MAX_LOCKED_CLIPS),
+      ];
+
+      if (toDelete.length > 0) {
         await new Promise((resolve) => {
           const tx = db.transaction(STORE_NAME, 'readwrite');
           const store = tx.objectStore(STORE_NAME);
@@ -379,6 +582,51 @@
         });
       }
 
+      await refreshClipsUI();
+    }
+
+    async function markClipLocked(clipId, reason = 'Impact Lock') {
+      const db = await openDB();
+      if (!db) {
+        const item = memoryFallback.find((c) => c.id === clipId);
+        if (item) {
+          item.locked = true;
+          item.lockReason = reason;
+        }
+        await refreshClipsUI();
+        return;
+      }
+      await new Promise((resolve) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const getReq = store.get(clipId);
+        getReq.onsuccess = () => {
+          const rec = getReq.result;
+          if (rec) {
+            rec.locked = true;
+            rec.lockReason = reason;
+            store.put(rec);
+          }
+        };
+        tx.oncomplete = resolve;
+        tx.onerror = resolve;
+      });
+      await refreshClipsUI();
+    }
+
+    async function deleteClip(clipId) {
+      const db = await openDB();
+      if (!db) {
+        memoryFallback = memoryFallback.filter((c) => c.id !== clipId);
+        await refreshClipsUI();
+        return;
+      }
+      await new Promise((resolve) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).delete(clipId);
+        tx.oncomplete = resolve;
+        tx.onerror = resolve;
+      });
       await refreshClipsUI();
     }
 
@@ -397,9 +645,10 @@
       });
     }
 
-    function triggerDownload(blob, mimeType, createdAt = Date.now()) {
+    function triggerDownload(blob, mimeType, createdAt = Date.now(), locked = false) {
       const ext = mimeType && mimeType.includes('mp4') ? 'mp4' : 'webm';
-      const filename = `LankaDrive_${formatTimestampFilename(new Date(createdAt))}.${ext}`;
+      const prefix = locked ? 'LankaDrive_LOCKED_' : 'LankaDrive_';
+      const filename = `${prefix}${formatTimestampFilename(new Date(createdAt))}.${ext}`;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -408,16 +657,20 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 15000);
-      showToast(`Saved ${filename} (${formatBytes(blob.size)})`, 2, 4000);
+      showToast(`Saved ${filename} (${formatBytes(blob.size)})`, 3, 4000);
     }
 
     async function refreshClipsUI() {
       const clips = await getClips();
-      dom.clipCountBadge.textContent = `${clips.length}/${MAX_LOOP_CLIPS}`;
+      const loopCount = clips.filter((c) => !c.locked).length;
+      const lockedCount = clips.filter((c) => c.locked).length;
+      dom.clipCountBadge.textContent = lockedCount > 0
+        ? `${loopCount}/${MAX_LOOP_CLIPS} 🔒${lockedCount}`
+        : `${loopCount}/${MAX_LOOP_CLIPS}`;
 
       if (!clips.length) {
         dom.clipsList.innerHTML =
-          '<div class="empty-clips">No clips recorded yet. Press REC to start 3-minute loop recording.</div>';
+          '<div class="empty-clips">No clips recorded yet. Press REC to start 3-minute watermarked loop recording.</div>';
         return;
       }
 
@@ -427,27 +680,44 @@
         row.className = 'clip-item';
         const dt = new Date(clip.createdAt);
         const timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        const lockHtml = clip.locked
+          ? `<span class="clip-badge-lock">🔒 ${clip.lockReason || 'LOCKED'}</span>`
+          : '';
         row.innerHTML = `
           <div class="clip-meta">
-            <div class="clip-title">Clip #${clips.length - index} • ${timeStr}</div>
+            <div class="clip-title">Clip #${clips.length - index} • ${timeStr}${lockHtml}</div>
             <div class="clip-sub">${formatDuration(clip.durationSec || 0)} • ${formatBytes(clip.blob?.size || 0)}</div>
           </div>
-          <button class="clip-dl-btn">Download</button>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button class="clip-dl-btn">Save</button>
+            ${clip.locked ? '<button class="pin-row-del" title="Delete locked clip">🗑</button>' : ''}
+          </div>
         `;
         row.querySelector('.clip-dl-btn').addEventListener('click', () => {
-          triggerDownload(clip.blob, clip.mimeType, clip.createdAt);
+          triggerDownload(clip.blob, clip.mimeType, clip.createdAt, clip.locked);
         });
+        const delBtn = row.querySelector('.pin-row-del');
+        if (delBtn) {
+          delBtn.addEventListener('click', () => deleteClip(clip.id));
+        }
         dom.clipsList.appendChild(row);
       });
     }
 
-    return { saveClip, getClips, triggerDownload, refreshClipsUI };
+    return { saveClip, markClipLocked, deleteClip, getClips, triggerDownload, refreshClipsUI };
   })();
 
   /* ------------------------------------------------------------------------
-     Module 3: Loop-Recording Dashcam (MediaRecorder API)
+     Module 3: Watermarked Canvas Compositor & Loop Dashcam (MediaRecorder)
      ------------------------------------------------------------------------ */
   const DashcamRecorder = (() => {
+    const recCanvas = document.createElement('canvas');
+    recCanvas.width = 1280;
+    recCanvas.height = 720;
+    const recCtx = recCanvas.getContext('2d');
+
+    let compositorTimer = null;
+    let compositorStream = null;
     let mediaRecorder = null;
     let currentChunks = [];
     let segmentStartTime = 0;
@@ -455,6 +725,8 @@
     let uiTimerInterval = null;
     let activeMimeType = 'video/webm';
     let pendingSaveDownload = false;
+    let pendingLockCurrent = false;
+    let pendingLockReason = '';
     let restartAfterStop = false;
 
     function pickMimeType() {
@@ -473,18 +745,136 @@
       return '';
     }
 
-    function getActiveStream() {
-      if (state.cameraStream && state.cameraActive) {
-        return state.cameraStream;
+    function hasActiveVideoSource() {
+      if (state.cameraStream && state.cameraActive) return true;
+      if (state.demoMode) return true;
+      return false;
+    }
+
+    /**
+     * Composites live camera or Demo video + crisp telemetry watermark bar at 30 FPS.
+     */
+    function drawCompositorFrame() {
+      const w = recCanvas.width;
+      const h = recCanvas.height;
+
+      recCtx.fillStyle = '#050811';
+      recCtx.fillRect(0, 0, w, h);
+
+      if (state.cameraActive && dom.cameraVideo.readyState >= 2) {
+        recCtx.save();
+        if (state.facingMode === 'user') {
+          recCtx.translate(w, 0);
+          recCtx.scale(-1, 1);
+        }
+        recCtx.drawImage(dom.cameraVideo, 0, 0, w, h);
+        recCtx.restore();
+      } else if (state.demoMode) {
+        recCtx.drawImage(dom.demoCanvas, 0, 0, w, h);
       }
-      if (state.demoMode && typeof dom.demoCanvas.captureStream === 'function') {
-        return dom.demoCanvas.captureStream(24);
+
+      // Burn-in Telemetry Bar at bottom corner
+      const timestamp = formatWatermarkDate(new Date());
+      const speedStr = `${Math.round(state.speedKmh)} km/h`;
+      const gpsStr =
+        state.lat != null && state.lon != null
+          ? `${state.lat.toFixed(5)}, ${state.lon.toFixed(5)}`
+          : 'GPS WAIT';
+      const telemetryText = `LankaDrive AI | ${timestamp} | ${speedStr} | ${gpsStr}`;
+
+      const barH = 38;
+      const barY = h - barH - 14;
+      const barX = 14;
+
+      recCtx.save();
+      recCtx.font = '700 18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      const textW = recCtx.measureText(telemetryText).width;
+      const padX = 16;
+      const pillW = Math.min(w - 28, textW + padX * 2 + 22);
+
+      // Semi-transparent backdrop bar
+      recCtx.fillStyle = 'rgba(5, 8, 17, 0.78)';
+      recCtx.strokeStyle = pendingLockCurrent ? 'rgba(255, 179, 0, 0.9)' : 'rgba(0, 229, 255, 0.55)';
+      recCtx.lineWidth = 1.5;
+      recCtx.beginPath();
+      if (typeof recCtx.roundRect === 'function') {
+        recCtx.roundRect(barX, barY, pillW, barH, 8);
+      } else {
+        recCtx.rect(barX, barY, pillW, barH);
       }
-      return null;
+      recCtx.fill();
+      recCtx.stroke();
+
+      // Blinking REC dot inside watermark
+      const blinkOn = Math.floor(Date.now() / 500) % 2 === 0;
+      recCtx.fillStyle = blinkOn ? '#ff1744' : 'rgba(255, 23, 68, 0.35)';
+      recCtx.beginPath();
+      recCtx.arc(barX + 14, barY + barH / 2, 5, 0, Math.PI * 2);
+      recCtx.fill();
+
+      // Telemetry text
+      recCtx.fillStyle = '#f4f8ff';
+      recCtx.textBaseline = 'middle';
+      recCtx.textAlign = 'left';
+      recCtx.fillText(telemetryText, barX + 26, barY + barH / 2 + 0.5);
+
+      // Impact Lock stamp if protected
+      if (pendingLockCurrent) {
+        const lockLabel = 'LOCKED';
+        const lockW = 92;
+        recCtx.fillStyle = 'rgba(255, 179, 0, 0.92)';
+        recCtx.beginPath();
+        if (typeof recCtx.roundRect === 'function') {
+          recCtx.roundRect(w - lockW - 14, barY, lockW, barH, 8);
+        } else {
+          recCtx.rect(w - lockW - 14, barY, lockW, barH);
+        }
+        recCtx.fill();
+        recCtx.fillStyle = '#070b14';
+        recCtx.textAlign = 'center';
+        recCtx.fillText(lockLabel, w - lockW / 2 - 14, barY + barH / 2 + 0.5);
+      }
+      recCtx.restore();
+    }
+
+    function ensureCompositorStream() {
+      if (!hasActiveVideoSource()) return null;
+      if (typeof recCanvas.captureStream !== 'function') {
+        return state.cameraStream || null;
+      }
+
+      // Match source resolution cleanly (max 1280x720 for smooth 30 FPS mobile encoding)
+      if (state.cameraActive && dom.cameraVideo.videoWidth > 0) {
+        recCanvas.width = Math.min(1280, dom.cameraVideo.videoWidth);
+        recCanvas.height = Math.min(720, dom.cameraVideo.videoHeight);
+      } else {
+        recCanvas.width = 1280;
+        recCanvas.height = 720;
+      }
+
+      drawCompositorFrame();
+      if (!compositorTimer) {
+        compositorTimer = setInterval(drawCompositorFrame, 33); // ~30 FPS
+      }
+      if (!compositorStream) {
+        compositorStream = recCanvas.captureStream(30);
+      }
+      return compositorStream;
+    }
+
+    function stopCompositor() {
+      if (compositorTimer) {
+        clearInterval(compositorTimer);
+        compositorTimer = null;
+      }
+      if (compositorStream) {
+        compositorStream.getTracks().forEach((t) => t.stop());
+        compositorStream = null;
+      }
     }
 
     function startSegment() {
-      const stream = getActiveStream();
+      const stream = ensureCompositorStream();
       if (!stream) {
         showToast('Enable Camera or Demo Drive before starting REC', 1, 3500);
         stop();
@@ -498,10 +888,12 @@
       }
 
       currentChunks = [];
+      pendingLockCurrent = false;
+      pendingLockReason = '';
       activeMimeType = pickMimeType();
       const options = activeMimeType
-        ? { mimeType: activeMimeType, videoBitsPerSecond: 2200000 }
-        : { videoBitsPerSecond: 2200000 };
+        ? { mimeType: activeMimeType, videoBitsPerSecond: 2400000 }
+        : { videoBitsPerSecond: 2400000 };
 
       try {
         mediaRecorder = new MediaRecorder(stream, options);
@@ -523,9 +915,14 @@
         clearTimeout(loopRotateTimer);
         const durationSec = Math.max(1, (Date.now() - segmentStartTime) / 1000);
         const shouldDownload = pendingSaveDownload;
+        const shouldLock = pendingLockCurrent;
+        const lockReason = pendingLockReason;
         const shouldRestart = restartAfterStop && state.isRecording;
         const chunksSnapshot = currentChunks;
+
         pendingSaveDownload = false;
+        pendingLockCurrent = false;
+        pendingLockReason = '';
         restartAfterStop = false;
         currentChunks = [];
         if (mediaRecorder === recorderRef) {
@@ -541,20 +938,24 @@
             mimeType: mime,
             durationSec,
             createdAt,
+            locked: shouldLock,
+            lockReason,
           });
           if (shouldDownload) {
-            ClipStore.triggerDownload(blob, mime, createdAt);
+            ClipStore.triggerDownload(blob, mime, createdAt, shouldLock);
           }
         }
 
         if (shouldRestart && state.isRecording) {
           startSegment();
+        } else if (!state.isRecording) {
+          stopCompositor();
         }
       };
 
-      mediaRecorder.start(2000); // 2s timeslice ensures immediate chunk availability
+      mediaRecorder.start(2000);
 
-      // Rotate every 3 minutes (180,000 ms)
+      // Rotate every 3 minutes
       clearTimeout(loopRotateTimer);
       loopRotateTimer = setTimeout(() => {
         if (mediaRecorder && mediaRecorder.state === 'recording') {
@@ -565,8 +966,7 @@
     }
 
     function start() {
-      const stream = getActiveStream();
-      if (!stream) {
+      if (!hasActiveVideoSource()) {
         showToast('Start Camera or Demo Drive first to record', 1, 3500);
         return false;
       }
@@ -585,7 +985,7 @@
         dom.recTimer.textContent = formatDuration(elapsed);
       }, 500);
 
-      showToast('Loop REC started (3-min segments, auto-keep 3 clips)', 2, 3000);
+      showToast('Watermark Loop REC started (30 FPS telemetry burn-in)', 3, 3200);
       return true;
     }
 
@@ -601,38 +1001,190 @@
 
       if (mediaRecorder && mediaRecorder.state !== 'inactive') {
         mediaRecorder.stop();
+      } else {
+        stopCompositor();
       }
     }
 
     async function lockAndSaveClip() {
       if (state.isRecording && mediaRecorder && mediaRecorder.state === 'recording') {
-        // Flush current clip for a clean downloadable file & immediately begin next loop chunk
         pendingSaveDownload = true;
+        pendingLockCurrent = true;
+        pendingLockReason = 'Manual Lock';
         restartAfterStop = true;
         mediaRecorder.stop();
         return;
       }
 
-      // Otherwise download the latest buffered clip in IndexedDB
       const clips = await ClipStore.getClips();
       if (clips.length > 0) {
-        ClipStore.triggerDownload(clips[0].blob, clips[0].mimeType, clips[0].createdAt);
+        await ClipStore.markClipLocked(clips[0].id, 'Manual Lock');
+        ClipStore.triggerDownload(clips[0].blob, clips[0].mimeType, clips[0].createdAt, true);
       } else {
-        showToast('No clip in buffer yet — tap REC to start recording', 2, 3500);
+        showToast('No clip in buffer yet — tap REC to start recording', 3, 3500);
       }
     }
 
-    return { start, stop, lockAndSaveClip };
+    async function protectImpactSegment(reason = 'Impact / Hard Brake') {
+      if (state.isRecording && mediaRecorder && mediaRecorder.state === 'recording') {
+        pendingLockCurrent = true;
+        pendingLockReason = reason;
+        restartAfterStop = true;
+        // Brief 1.2s post-impact capture before sealing locked segment
+        setTimeout(() => {
+          if (mediaRecorder && mediaRecorder.state === 'recording' && pendingLockCurrent) {
+            mediaRecorder.stop();
+          }
+        }, 1200);
+        return true;
+      }
+
+      const clips = await ClipStore.getClips();
+      if (clips.length > 0) {
+        await ClipStore.markClipLocked(clips[0].id, reason);
+        return true;
+      }
+      return false;
+    }
+
+    return { start, stop, lockAndSaveClip, protectImpactSegment };
   })();
 
   /* ------------------------------------------------------------------------
-     Module 4: Bilingual Priority Voice Engine (Sinhala si-LK & English en-US)
+     Module 4: Auto-Impact / Hard-Braking Lock Detector (DeviceMotionEvent)
+     ------------------------------------------------------------------------ */
+  const ImpactDetector = (() => {
+    const IMPACT_THRESHOLD_MS2 = 17.5; // ~1.78G sudden jolt / hard brake
+    const IMPACT_COOLDOWN_MS = 10000;
+    let listenerActive = false;
+    let lastImpactAt = 0;
+    let gravX = 0;
+    let gravY = 0;
+    let gravZ = 9.81;
+
+    function updateStatusUI(text) {
+      if (dom.motionStatusText) {
+        dom.motionStatusText.textContent = text;
+      }
+    }
+
+    async function triggerImpactLock(gForce = 2.1, isTest = false) {
+      const now = Date.now();
+      if (!isTest && now - lastImpactAt < IMPACT_COOLDOWN_MS) return;
+      lastImpactAt = now;
+
+      AudioAlert.playImpactChime();
+      const locked = await DashcamRecorder.protectImpactSegment(
+        isTest ? 'Test Lock' : `Impact ${gForce.toFixed(1)}G`
+      );
+
+      showSafetyBanner({
+        icon: '🔒',
+        title: isTest ? 'IMPACT LOCK TEST TRIGGERED' : `IMPACT / HARD BRAKE (${gForce.toFixed(1)}G)`,
+        subtitle: locked
+          ? 'Video clip locked & protected from overwrite. • වීඩියෝව ආරක්ෂිතව සුරකින ලදී.'
+          : 'Impact detected (start REC to auto-lock clips).',
+        level: 'danger',
+        durationMs: 4200,
+      });
+
+      VoiceEngine.speakCritical(
+        'Sudden impact detected. Video clip locked.',
+        'හදිසි කම්පනයක් හඳුනා ගන්නා ලදී. වීඩියෝව ආරක්ෂිතව සුරකින ලදී.'
+      );
+    }
+
+    function handleMotion(e) {
+      if (!state.settings.impactLockEnabled) return;
+
+      let ax = e.acceleration?.x;
+      let ay = e.acceleration?.y;
+      let az = e.acceleration?.z;
+
+      if (ax == null || ay == null || az == null) {
+        const ag = e.accelerationIncludingGravity;
+        if (!ag || ag.x == null) return;
+        // High-pass filter gravity vector
+        const alpha = 0.85;
+        gravX = alpha * gravX + (1 - alpha) * ag.x;
+        gravY = alpha * gravY + (1 - alpha) * ag.y;
+        gravZ = alpha * gravZ + (1 - alpha) * ag.z;
+        ax = ag.x - gravX;
+        ay = ag.y - gravY;
+        az = ag.z - gravZ;
+      }
+
+      const mag = Math.sqrt(ax * ax + ay * ay + az * az);
+      if (mag > IMPACT_THRESHOLD_MS2) {
+        const gForce = mag / 9.81;
+        triggerImpactLock(gForce, false);
+      }
+    }
+
+    function attachListener() {
+      if (listenerActive) return;
+      window.addEventListener('devicemotion', handleMotion, true);
+      listenerActive = true;
+      updateStatusUI('Accelerometer: Active (Auto-Lock Armed)');
+    }
+
+    async function requestPermission() {
+      if (typeof DeviceMotionEvent === 'undefined') {
+        updateStatusUI('Accelerometer: Unavailable on this device');
+        showToast('Motion sensor is not available on this browser', 2, 3200);
+        return false;
+      }
+
+      if (typeof DeviceMotionEvent.requestPermission === 'function') {
+        try {
+          const res = await DeviceMotionEvent.requestPermission();
+          if (res === 'granted') {
+            attachListener();
+            showToast('iOS Motion Sensor enabled — Impact Lock armed!', 3, 3000);
+            return true;
+          }
+          updateStatusUI('Accelerometer: Permission denied');
+          showToast('Motion permission denied by iOS Safari', 2, 3200);
+          return false;
+        } catch (_) {
+          updateStatusUI('Accelerometer: Tap button again on HTTPS');
+          return false;
+        }
+      } else {
+        attachListener();
+        showToast('Accelerometer Impact Lock active!', 3, 2800);
+        return true;
+      }
+    }
+
+    function init() {
+      if (typeof DeviceMotionEvent === 'undefined') {
+        updateStatusUI('Accelerometer: Not supported on desktop');
+        return;
+      }
+      if (typeof DeviceMotionEvent.requestPermission === 'function') {
+        updateStatusUI('iOS Safari: Tap button below to allow motion sensor');
+      } else {
+        attachListener();
+      }
+    }
+
+    return { init, requestPermission, triggerImpactLock };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 5: 3-Tier Strict Priority Bilingual Voice Engine
+       Priority 1 (Critical): Crossing Hazard, Railway Crossing, Drowsiness
+       Priority 2 (Warning) : Lane Departure, Sharp Curve, Speed Limit, School Zone
+       Priority 3 (Info)    : Left/Right POIs, Saved Pins, Wikipedia Facts
      ------------------------------------------------------------------------ */
   const VoiceEngine = (() => {
     const synth = 'speechSynthesis' in window ? window.speechSynthesis : null;
     let voices = [];
-    let activePriority = 0; // 0 = idle, 1 = Safety, 2 = Tour Guide
+    let activePriority = 0; // 0 = idle, 1 = Critical, 2 = Warning, 3 = Info
+    let activeToken = 0;
     let p2Queue = [];
+    let p3Queue = [];
 
     function loadVoices() {
       if (!synth) return;
@@ -652,7 +1204,7 @@
       return voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(base)) || null;
     }
 
-    function buildUtterances(enText, siText) {
+    function buildUtterances(enText, siText, extraEnText = '') {
       const list = [];
       if ((state.langMode === 'en' || state.langMode === 'both') && enText) {
         list.push({ text: enText, lang: 'en-US' });
@@ -660,30 +1212,41 @@
       if ((state.langMode === 'si' || state.langMode === 'both') && siText) {
         list.push({ text: siText, lang: 'si-LK' });
       }
+      if (extraEnText) {
+        list.push({ text: extraEnText, lang: 'en-US' });
+      }
       return list;
     }
 
-    function speakSequence(items, priority, onDone) {
-      if (!synth || state.muted || !items.length) {
-        if (onDone) onDone();
+    function formatDisplayLine(enText, siText) {
+      if (state.langMode === 'si' && siText) return siText;
+      if (state.langMode === 'en' && enText) return enText;
+      if (enText && siText) return `${enText}  •  ${siText}`;
+      return enText || siText || '';
+    }
+
+    function speakBatch(batch, priority) {
+      if (!synth || state.muted || !batch.length) {
+        drainNext();
         return;
       }
 
-      let index = 0;
+      const myToken = ++activeToken;
+      activePriority = priority;
+      let idx = 0;
+
       function next() {
-        if (state.muted || index >= items.length) {
-          if (onDone) onDone();
-          return;
-        }
-        // If this is Priority 2 and a Priority 1 alert preempted us, abort
-        if (priority === 2 && activePriority === 1) {
+        if (myToken !== activeToken || state.muted) return;
+        if (idx >= batch.length) {
+          activePriority = 0;
+          drainNext();
           return;
         }
 
-        const entry = items[index++];
+        const entry = batch[idx++];
         const utter = new SpeechSynthesisUtterance(entry.text);
         utter.lang = entry.lang;
-        utter.rate = priority === 1 ? 1.08 : 1.0;
+        utter.rate = priority === 1 ? 1.08 : priority === 2 ? 1.04 : 0.99;
         utter.pitch = priority === 1 ? 1.05 : 1.0;
 
         const matchedVoice = findVoice(entry.lang);
@@ -701,81 +1264,108 @@
       next();
     }
 
-    /**
-     * Priority 1 (Safety): Immediately interrupts Tour Guide & clears queue.
-     */
-    function speakSafety(enText, siText) {
-      const displayLine =
-        state.langMode === 'si'
-          ? siText
-          : state.langMode === 'en'
-            ? enText
-            : `${enText}  •  ${siText}`;
-      showToast(displayLine, 1, 4500);
-
-      if (state.muted || !synth) return;
-
-      p2Queue = [];
-      activePriority = 1;
-      try {
-        synth.cancel();
-      } catch (_) { /* ignore */ }
-
-      const items = buildUtterances(enText, siText);
-      speakSequence(items, 1, () => {
-        activePriority = 0;
-      });
+    function drainNext() {
+      if (activePriority !== 0 || state.muted || !synth) return;
+      if (p2Queue.length > 0) {
+        speakBatch(p2Queue.shift(), 2);
+        return;
+      }
+      if (p3Queue.length > 0) {
+        speakBatch(p3Queue.shift(), 3);
+      }
     }
 
     /**
-     * Priority 2 (Tour Guide POI): Queued; never interrupts Priority 1.
+     * Priority 1 (Critical): Immediately interrupts P2 & P3 and clears lower queues.
      */
-    function speakTourGuide(enText, siText) {
-      const displayLine =
-        state.langMode === 'si'
-          ? siText
-          : state.langMode === 'en'
-            ? enText
-            : `${enText}  •  ${siText}`;
-      showToast(displayLine, 2, 5200);
-
+    function speakCritical(enText, siText) {
+      showToast(formatDisplayLine(enText, siText), 1, 4600);
       if (state.muted || !synth) return;
-      if (activePriority === 1) return; // Safety takes precedence
+
+      p2Queue = [];
+      p3Queue = [];
+      activeToken++;
+      try { synth.cancel(); } catch (_) { /* ignore */ }
 
       const items = buildUtterances(enText, siText);
-      if (activePriority === 2) {
-        if (p2Queue.length < 2) p2Queue.push(items);
+      speakBatch(items, 1);
+    }
+
+    /**
+     * Priority 2 (Warning): Interrupts P3 Info; never interrupts P1 Critical.
+     */
+    function speakWarning(enText, siText) {
+      showToast(formatDisplayLine(enText, siText), 2, 4400);
+      if (state.muted || !synth) return;
+
+      const items = buildUtterances(enText, siText);
+      if (!items.length) return;
+
+      p3Queue = []; // Warnings supersede queued tour narration
+
+      if (activePriority === 1) {
+        // Never interrupt Critical — queue at most 1 warning right after it
+        p2Queue = [items];
         return;
       }
 
-      const runNextP2 = (batch) => {
-        activePriority = 2;
-        speakSequence(batch, 2, () => {
-          if (activePriority !== 2) return;
-          if (p2Queue.length > 0) {
-            runNextP2(p2Queue.shift());
-          } else {
-            activePriority = 0;
-          }
-        });
-      };
+      if (activePriority === 2) {
+        if (p2Queue.length < 1) p2Queue.push(items);
+        return;
+      }
 
-      runNextP2(items);
+      // Preempt idle or P3
+      if (activePriority === 3) {
+        activeToken++;
+        try { synth.cancel(); } catch (_) { /* ignore */ }
+      }
+      speakBatch(items, 2);
+    }
+
+    /**
+     * Priority 3 (Info): Tour POIs, Saved Pins & Wikipedia Facts. Never interrupts P1 or P2.
+     */
+    function speakInfo(enText, siText, extraEnFact = '') {
+      const baseLine = formatDisplayLine(enText, siText);
+      const display = extraEnFact ? `${baseLine} — ${extraEnFact}` : baseLine;
+      showToast(display, 3, extraEnFact ? 6500 : 5200);
+
+      if (state.muted || !synth) return;
+      if (activePriority === 1 || activePriority === 2) return; // Safety always takes precedence
+
+      const items = buildUtterances(enText, siText, extraEnFact);
+      if (!items.length) return;
+
+      if (activePriority === 3) {
+        if (p3Queue.length < 2) p3Queue.push(items);
+        return;
+      }
+
+      speakBatch(items, 3);
     }
 
     function cancelAll() {
       p2Queue = [];
+      p3Queue = [];
+      activeToken++;
       activePriority = 0;
       if (synth) {
         try { synth.cancel(); } catch (_) { /* ignore */ }
       }
     }
 
-    return { speakSafety, speakTourGuide, cancelAll };
+    return {
+      speakCritical,
+      speakWarning,
+      speakInfo,
+      speakSafety: speakCritical,
+      speakTourGuide: speakInfo,
+      cancelAll,
+    };
   })();
 
   /* ------------------------------------------------------------------------
-     Module 5: Lightweight AI / Vision Safety Engine (4 FPS Canvas Analysis)
+     Module 6: Lightweight AI / Vision Safety Engine (4 FPS Canvas Analysis)
      ------------------------------------------------------------------------ */
   const VisionEngine = (() => {
     const ANALYSIS_W = 160;
@@ -788,7 +1378,6 @@
     let prevLuma = null;
     let intervalId = null;
 
-    // Cooldowns & rolling baselines
     let lastHazardAlert = 0;
     let lastLaneAlert = 0;
     let lastDrowsyAlert = 0;
@@ -798,7 +1387,6 @@
     let leftDriftFrames = 0;
     let rightDriftFrames = 0;
 
-    // Driver Monitor tracking
     let baseEyeCentroidY = null;
     let drowsyHoldFrames = 0;
 
@@ -836,6 +1424,7 @@
       lastHazardAlert = now;
       state.activeHazardUntil = now + 3500;
 
+      AudioAlert.playCriticalChime();
       showSafetyBanner({
         icon: '⚠️',
         title: sourceTag ? `HAZARD AHEAD (${sourceTag})` : 'HAZARD AHEAD',
@@ -844,7 +1433,7 @@
         durationMs: 3600,
       });
 
-      VoiceEngine.speakSafety(
+      VoiceEngine.speakCritical(
         'Caution! Object or person ahead.',
         'අවධානයෙන්! ඉදිරියෙන් බාධකයක් තිබෙනවා.'
       );
@@ -866,7 +1455,7 @@
         durationMs: 3300,
       });
 
-      VoiceEngine.speakSafety(
+      VoiceEngine.speakWarning(
         'Lane departure warning.',
         'වාහනය මංතීරුවෙන් පිටතට යනවා.'
       );
@@ -878,6 +1467,7 @@
       lastDrowsyAlert = now;
       state.activeDrowsyUntil = now + 4000;
 
+      AudioAlert.playCriticalChime();
       showSafetyBanner({
         icon: '😴',
         title: 'DRIVER DROWSINESS ALERT',
@@ -886,7 +1476,7 @@
         durationMs: 4000,
       });
 
-      VoiceEngine.speakSafety(
+      VoiceEngine.speakCritical(
         'Driver drowsiness warning! Please stay alert.',
         'රියදුරුට නිදිමත ඇති වී තිබේ! කරුණාකර අවධානයෙන් රිය පදවන්න.'
       );
@@ -906,7 +1496,6 @@
         const { data } = offCtx.getImageData(0, 0, ANALYSIS_W, ANALYSIS_H);
         const luma = new Uint8Array(ANALYSIS_W * ANALYSIS_H);
         for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-          // Fast perceptual Rec.601 luma
           luma[p] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
         }
         return luma;
@@ -921,10 +1510,9 @@
         return;
       }
 
-      const sens = state.calib.sensitivity; // 1=Low, 2=Med, 3=High
+      const sens = state.calib.sensitivity;
       const geom = getLaneGeometry(ANALYSIS_W, ANALYSIS_H);
 
-      // 1. Central Danger Zone Motion Analysis (shake-compensated)
       const roiX0 = Math.max(2, Math.floor(geom.centerX - ANALYSIS_W * 0.2));
       const roiX1 = Math.min(ANALYSIS_W - 2, Math.floor(geom.centerX + ANALYSIS_W * 0.2));
       const roiY0 = Math.max(2, Math.floor(geom.horizonY - ANALYSIS_H * 0.14));
@@ -967,7 +1555,7 @@
         triggerCrossingHazard();
       }
 
-      // 2. Lane Drift Lateral Contrast Shift Detection (when Speed > 30 km/h)
+      // Lane Drift Detection when Speed > 30 km/h
       if (state.speedKmh > LANE_DRIFT_MIN_SPEED_KMH) {
         const yStart = Math.floor(ANALYSIS_H * 0.68);
         const yEnd = Math.floor(ANALYSIS_H * 0.92);
@@ -1009,7 +1597,6 @@
         } else {
           leftDriftFrames = Math.max(0, leftDriftFrames - 1);
           rightDriftFrames = Math.max(0, rightDriftFrames - 1);
-          // Smooth EMA baseline update only when centered
           leftEdgeBaseline = leftEdgeBaseline * 0.9 + avgLeft * 0.1;
           rightEdgeBaseline = rightEdgeBaseline * 0.9 + avgRight * 0.1;
         }
@@ -1032,7 +1619,6 @@
         return;
       }
 
-      // Upper-center Face & Eye Region
       const x0 = Math.floor(ANALYSIS_W * 0.30);
       const x1 = Math.floor(ANALYSIS_W * 0.70);
       const y0 = Math.floor(ANALYSIS_H * 0.18);
@@ -1048,11 +1634,9 @@
         for (let x = x0; x < x1; x += 2) {
           const idx = rowOff + x;
           const lum = luma[idx];
-          const diff = Math.abs(lum - prevLuma[idx]);
-          faceMotionSum += diff;
+          faceMotionSum += Math.abs(lum - prevLuma[idx]);
           count++;
 
-          // Dark features (eyes / brows / head top) carry weight
           const darkness = Math.max(0, 140 - lum);
           if (darkness > 20) {
             darkWeightSum += darkness;
@@ -1074,7 +1658,6 @@
       const sens = state.calib.sensitivity;
       const dropThresh = sens === 3 ? 4.2 : sens === 2 ? 5.8 : 7.5;
 
-      // Head nod downward OR prolonged microsleep stillness + droop
       if (headDrop > dropThresh || (avgMotion < 2.2 && headDrop > dropThresh * 0.55)) {
         drowsyHoldFrames++;
       } else {
@@ -1083,7 +1666,7 @@
 
       state.visionDebug.driverScore = drowsyHoldFrames;
 
-      if (drowsyHoldFrames >= 5) { // ~1.25s sustained head-nod/droop at 4 FPS
+      if (drowsyHoldFrames >= 5) {
         drowsyHoldFrames = 0;
         triggerDrowsinessAlert();
       }
@@ -1119,7 +1702,7 @@
   })();
 
   /* ------------------------------------------------------------------------
-     Module 6: HUD Overlay Canvas Renderer (Lane Guides, Danger Box, Driver UI)
+     Module 7: HUD Overlay Canvas Renderer (Lane Guides, Curve Arrows, Driver UI)
      ------------------------------------------------------------------------ */
   const HudRenderer = (() => {
     const ctx = dom.hudCanvas.getContext('2d');
@@ -1140,19 +1723,15 @@
       ctx.strokeStyle = color;
       ctx.lineWidth = lineWidth;
       ctx.beginPath();
-      // Top-left
       ctx.moveTo(x, y + len);
       ctx.lineTo(x, y);
       ctx.lineTo(x + len, y);
-      // Top-right
       ctx.moveTo(x + w - len, y);
       ctx.lineTo(x + w, y);
       ctx.lineTo(x + w, y + len);
-      // Bottom-left
       ctx.moveTo(x, y + h - len);
       ctx.lineTo(x, y + h);
       ctx.lineTo(x + len, y + h);
-      // Bottom-right
       ctx.moveTo(x + w - len, y + h);
       ctx.lineTo(x + w, y + h);
       ctx.lineTo(x + w, y + h - len);
@@ -1163,6 +1742,7 @@
       const geom = VisionEngine.getLaneGeometry(w, h);
       const hazardActive = now < state.activeHazardUntil;
       const driftActive = now < state.activeLaneDriftUntil;
+      const curveActive = now < state.activeCurveUntil;
       const driftSide = driftActive ? state.activeLaneDriftSide : null;
 
       // Translucent lane corridor fill
@@ -1170,7 +1750,7 @@
       if (hazardActive) {
         grad.addColorStop(0, 'rgba(255, 23, 68, 0.04)');
         grad.addColorStop(1, 'rgba(255, 23, 68, 0.24)');
-      } else if (driftActive) {
+      } else if (driftActive || curveActive) {
         grad.addColorStop(0, 'rgba(255, 179, 0, 0.04)');
         grad.addColorStop(1, 'rgba(255, 179, 0, 0.2)');
       } else {
@@ -1230,6 +1810,29 @@
       ctx.stroke();
       ctx.restore();
 
+      // Dynamic Sharp Curve Chevron Indicator on HUD Canvas
+      if (curveActive && state.activeCurveSide) {
+        const dir = state.activeCurveSide === 'right' ? 1 : -1;
+        const pulse = 0.55 + 0.45 * Math.sin(now / 140);
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 179, 0, ${pulse})`;
+        ctx.lineWidth = 5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.shadowColor = '#ff9100';
+        ctx.shadowBlur = 14;
+        const cy = geom.horizonY + 34;
+        for (let i = -1; i <= 1; i++) {
+          const cx = geom.centerX + i * 26 * dir;
+          ctx.beginPath();
+          ctx.moveTo(cx - 10 * dir, cy - 14);
+          ctx.lineTo(cx + 8 * dir, cy);
+          ctx.lineTo(cx - 10 * dir, cy + 14);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
       // Central Danger Zone ROI Box
       const boxW = w * 0.36;
       const boxH = h * 0.32;
@@ -1277,7 +1880,6 @@
       ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Eye-line reticle
       ctx.setLineDash([]);
       ctx.strokeStyle = drowsyActive ? '#ff5252' : 'rgba(0, 229, 255, 0.65)';
       ctx.lineWidth = 1.5;
@@ -1320,7 +1922,929 @@
   })();
 
   /* ------------------------------------------------------------------------
-     Module 7: Real-Time GPS & OpenStreetMap Overpass Tour Guide
+     Module 8: Live Side Mini-Map (Leaflet.js + CARTO Dark Matter + Heading-Up)
+     ------------------------------------------------------------------------ */
+  const MiniMapEngine = (() => {
+    let map = null;
+    let vehicleMarker = null;
+    let breadcrumbLine = null;
+    let poiLayer = null;
+    let hazardLayer = null;
+    let curveLayer = null;
+    let pinLayer = null;
+    let trailCoords = [];
+    let cartoTileErrors = 0;
+    let usingOsmFallback = false;
+    let activeTileLayer = null;
+    let continuousHeading = 0;
+    let lastRawHeading = null;
+    let collapsed = false;
+    let expanded = false;
+    let lastCenterUpdate = 0;
+
+    function createVehicleIcon() {
+      return L.divIcon({
+        className: 'veh-arrow-icon',
+        iconSize: [30, 30],
+        iconAnchor: [15, 15],
+        html: `
+          <div class="veh-arrow-wrap" id="vehArrowWrap">
+            <svg viewBox="0 0 32 32" width="28" height="28">
+              <polygon points="16,2 27,28 16,22 5,28" fill="#00e5ff" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+            </svg>
+          </div>
+        `,
+      });
+    }
+
+    function createBadgeIcon(typeClass, emoji) {
+      return L.divIcon({
+        className: 'ld-map-marker',
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+        html: `<div class="ld-marker-badge ${typeClass}">${emoji}</div>`,
+      });
+    }
+
+    function attachCartoTiles() {
+      if (!map) return;
+      if (activeTileLayer) map.removeLayer(activeTileLayer);
+      usingOsmFallback = false;
+      cartoTileErrors = 0;
+
+      const carto = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+        subdomains: 'abcd',
+        maxZoom: 19,
+        attribution: '&copy; OSM &copy; CARTO',
+      });
+
+      carto.on('tileerror', () => {
+        cartoTileErrors++;
+        if (cartoTileErrors >= 4 && !usingOsmFallback) {
+          attachOsmFallbackTiles();
+        }
+      });
+
+      carto.addTo(map);
+      activeTileLayer = carto;
+    }
+
+    function attachOsmFallbackTiles() {
+      if (!map || usingOsmFallback) return;
+      usingOsmFallback = true;
+      if (activeTileLayer) map.removeLayer(activeTileLayer);
+
+      let osmErrors = 0;
+      const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap',
+      });
+      osm.on('tileerror', () => {
+        osmErrors++;
+        if (osmErrors >= 5) {
+          dom.mapOfflineNotice.classList.remove('hidden');
+        }
+      });
+      osm.on('tileload', () => {
+        dom.mapOfflineNotice.classList.add('hidden');
+      });
+      osm.addTo(map);
+      activeTileLayer = osm;
+    }
+
+    function init() {
+      if (typeof L === 'undefined' || !dom.miniMap) {
+        dom.mapOfflineNotice.textContent = 'Leaflet CDN offline';
+        dom.mapOfflineNotice.classList.remove('hidden');
+        return;
+      }
+
+      map = L.map(dom.miniMap, {
+        center: [6.9271, 79.8445], // Colombo Galle Face default
+        zoom: 16,
+        zoomControl: false,
+        dragging: true,
+        scrollWheelZoom: false,
+        doubleClickZoom: false,
+        boxZoom: false,
+      });
+
+      attachCartoTiles();
+
+      breadcrumbLine = L.polyline([], {
+        color: '#00e5ff',
+        weight: 4,
+        opacity: 0.92,
+        smoothFactor: 1.2,
+        className: 'breadcrumb-trail',
+      }).addTo(map);
+
+      poiLayer = L.layerGroup().addTo(map);
+      hazardLayer = L.layerGroup().addTo(map);
+      curveLayer = L.layerGroup().addTo(map);
+      pinLayer = L.layerGroup().addTo(map);
+
+      vehicleMarker = L.marker([6.9271, 79.8445], {
+        icon: createVehicleIcon(),
+        zIndexOffset: 1000,
+      }).addTo(map);
+
+      updateOrientationUI();
+      setTimeout(() => map && map.invalidateSize(), 350);
+    }
+
+    function updateOrientationUI() {
+      const headingUp = state.settings.mapHeadingUp;
+      dom.mapModeTag.textContent = headingUp ? '▲ HDG-UP' : 'N NORTH-UP';
+      dom.btnMapOrientation.classList.toggle('active', headingUp);
+      applyRotation(state.headingDeg);
+    }
+
+    function applyRotation(headingDeg) {
+      if (lastRawHeading === null) {
+        continuousHeading = headingDeg;
+      } else {
+        const delta = angleDiff(headingDeg, lastRawHeading);
+        continuousHeading += delta;
+      }
+      lastRawHeading = headingDeg;
+
+      const headingUp = state.settings.mapHeadingUp;
+      if (headingUp) {
+        dom.miniMapViewport.style.transform = `rotate(${-continuousHeading.toFixed(1)}deg)`;
+      } else {
+        dom.miniMapViewport.style.transform = 'rotate(0deg)';
+      }
+
+      const arrowEl = document.getElementById('vehArrowWrap');
+      if (arrowEl) {
+        // Rotating marker by +continuousHeading cancels the viewport's -continuousHeading in Heading-Up
+        // (keeping arrow pointing straight UP), and points true compass bearing in North-Up!
+        arrowEl.style.transform = `rotate(${continuousHeading.toFixed(1)}deg)`;
+      }
+    }
+
+    function updatePosition(lat, lon, headingDeg, appendTrail = true) {
+      if (!map || lat == null || lon == null) return;
+      const ll = [lat, lon];
+
+      if (vehicleMarker) {
+        vehicleMarker.setLatLng(ll);
+      }
+
+      if (appendTrail) {
+        const last = trailCoords[trailCoords.length - 1];
+        if (!last || distanceMeters(last[0], last[1], lat, lon) >= 6) {
+          trailCoords.push(ll);
+          if (trailCoords.length > 600) {
+            trailCoords = trailCoords.slice(-600);
+          }
+          if (breadcrumbLine) breadcrumbLine.setLatLngs(trailCoords);
+        }
+      }
+
+      const now = Date.now();
+      if (!collapsed && now - lastCenterUpdate > 120) {
+        lastCenterUpdate = now;
+        map.setView(ll, map.getZoom(), { animate: false });
+      }
+
+      applyRotation(headingDeg);
+    }
+
+    function clearTrail() {
+      trailCoords = [];
+      if (breadcrumbLine) breadcrumbLine.setLatLngs([]);
+    }
+
+    function renderPois(pois) {
+      if (!poiLayer || typeof L === 'undefined') return;
+      poiLayer.clearLayers();
+      const catEmoji = {
+        police: '🚔',
+        hospital: '🏥',
+        hotel: '🏨',
+        restaurant: '🍽️',
+        temple: '🛕',
+        historic: '🏛️',
+        fuel: '⛽',
+      };
+      (pois || []).slice(0, 35).forEach((p) => {
+        const icon = createBadgeIcon('ld-marker-poi', catEmoji[p.category] || '📍');
+        L.marker([p.lat, p.lon], { icon })
+          .bindTooltip(p.name || p.category, { direction: 'top', offset: [0, -8] })
+          .addTo(poiLayer);
+      });
+    }
+
+    function renderHazards(railways, schools) {
+      if (!hazardLayer || typeof L === 'undefined') return;
+      hazardLayer.clearLayers();
+      (railways || []).forEach((r) => {
+        L.marker([r.lat, r.lon], { icon: createBadgeIcon('ld-marker-rail', '🚂'), zIndexOffset: 400 })
+          .bindTooltip(r.name || 'Railway Crossing', { direction: 'top', offset: [0, -8] })
+          .addTo(hazardLayer);
+      });
+      (schools || []).forEach((s) => {
+        L.marker([s.lat, s.lon], { icon: createBadgeIcon('ld-marker-school', '🏫'), zIndexOffset: 300 })
+          .bindTooltip(s.name || 'School Zone', { direction: 'top', offset: [0, -8] })
+          .addTo(hazardLayer);
+      });
+    }
+
+    function renderCurves(curves) {
+      if (!curveLayer || typeof L === 'undefined') return;
+      curveLayer.clearLayers();
+      (curves || []).slice(0, 20).forEach((c) => {
+        const arrow = c.direction === 'left' ? '↩' : '↪';
+        L.marker([c.lat, c.lon], { icon: createBadgeIcon('ld-marker-curve', arrow), zIndexOffset: 350 })
+          .bindTooltip(`Sharp ${c.direction || ''} Curve (${Math.round(c.angleDeg)}°)`, { direction: 'top', offset: [0, -8] })
+          .addTo(curveLayer);
+      });
+    }
+
+    function renderPins(pins) {
+      if (!pinLayer || typeof L === 'undefined') return;
+      pinLayer.clearLayers();
+      const tagIcons = { food: '🍜', shortcut: '🔀', caution: '⚠️' };
+      (pins || []).forEach((pin) => {
+        const emoji = tagIcons[pin.tag] || '📌';
+        L.marker([pin.lat, pin.lon], { icon: createBadgeIcon('ld-marker-pin', emoji), zIndexOffset: 500 })
+          .bindTooltip(pin.note || pin.tagLabel || 'Saved Pin', { direction: 'top', offset: [0, -8] })
+          .addTo(pinLayer);
+      });
+    }
+
+    function toggleOrientation() {
+      state.settings.mapHeadingUp = !state.settings.mapHeadingUp;
+      saveSettings();
+      updateOrientationUI();
+      showToast(
+        state.settings.mapHeadingUp ? 'Mini-Map: Heading-Up Mode' : 'Mini-Map: North-Up Mode',
+        3,
+        2200
+      );
+    }
+
+    function toggleExpand() {
+      expanded = !expanded;
+      dom.miniMapDock.classList.toggle('expanded', expanded);
+      dom.btnMapExpand.textContent = expanded ? '⤡' : '⤢';
+      dom.btnMapExpand.classList.toggle('active', expanded);
+      setTimeout(() => map && map.invalidateSize(), 280);
+    }
+
+    function setCollapsed(isCollapsed) {
+      collapsed = isCollapsed;
+      dom.miniMapDock.classList.toggle('hidden', collapsed);
+      dom.btnMapRestore.classList.toggle('hidden', !collapsed);
+      dom.app.classList.toggle('map-collapsed', collapsed);
+      if (!collapsed && map) {
+        setTimeout(() => {
+          map.invalidateSize();
+          if (state.lat != null && state.lon != null) {
+            map.setView([state.lat, state.lon], map.getZoom(), { animate: false });
+          }
+        }, 120);
+      }
+    }
+
+    return {
+      init,
+      updatePosition,
+      clearTrail,
+      renderPois,
+      renderHazards,
+      renderCurves,
+      renderPins,
+      toggleOrientation,
+      toggleExpand,
+      setCollapsed,
+    };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 9: Speed Limit Alert Monitor
+     ------------------------------------------------------------------------ */
+  const SpeedMonitor = (() => {
+    let lastAlertTime = 0;
+
+    function syncUI() {
+      const limit = state.settings.speedLimitKmh;
+      const enabled = state.settings.speedAlertEnabled;
+      dom.speedLimitVal.textContent = limit;
+      dom.speedLimitBadge.classList.toggle('disabled', !enabled);
+      dom.settingSpeedLimit.value = limit;
+      dom.settingSpeedAlertEnabled.checked = enabled;
+
+      dom.speedPresetChips.querySelectorAll('.preset-chip').forEach((btn) => {
+        btn.classList.toggle('active', Number(btn.dataset.speed) === limit);
+      });
+    }
+
+    function evaluate(speedKmh) {
+      if (!state.settings.speedAlertEnabled) {
+        state.isOverspeed = false;
+        dom.speedCluster.classList.remove('overspeed');
+        return;
+      }
+
+      const limit = Number(state.settings.speedLimitKmh) || 60;
+      const exceeding = speedKmh > limit;
+      state.isOverspeed = exceeding;
+      dom.speedCluster.classList.toggle('overspeed', exceeding);
+
+      if (exceeding) {
+        const now = Date.now();
+        if (now - lastAlertTime >= SPEED_ALERT_COOLDOWN_MS) {
+          lastAlertTime = now;
+          AudioAlert.playSpeedChime();
+          showSafetyBanner({
+            icon: '🚨',
+            title: `SPEED LIMIT EXCEEDED (${Math.round(speedKmh)} / ${limit} km/h)`,
+            subtitle: 'Speed limit exceeded. • නියමිත වේග සීමාව ඉක්මවා ඇත.',
+            level: 'warn',
+            durationMs: 3600,
+          });
+          VoiceEngine.speakWarning(
+            'Speed limit exceeded.',
+            'නියමිත වේග සීමාව ඉක්මවා ඇත.'
+          );
+        }
+      }
+    }
+
+    function resetCooldown() {
+      lastAlertTime = 0;
+    }
+
+    return { syncUI, evaluate, resetCooldown };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 10: Sri Lanka Road Hazards & Geometry Engine
+     (Railway Crossings, School Zones, Sharp Curves > 45°)
+     ------------------------------------------------------------------------ */
+  const RoadHazardEngine = (() => {
+    let cachedRailways = [];
+    let cachedSchools = [];
+    let cachedRoadWays = [];
+    let cachedCurves = [];
+
+    const hazardCooldowns = new Map(); // id -> timestamp
+    let lastCurveGlobalAlert = 0;
+
+    /**
+     * Extracts sharp bends (> 45°) from Overpass way geometry arrays using
+     * smoothed ~15-25m chord vectors to prevent false triggers on micro-nodes.
+     */
+    function extractSharpCurvesFromWays(ways) {
+      const detected = [];
+
+      for (const way of ways) {
+        const geom = way.geometry;
+        if (!Array.isArray(geom) || geom.length < 3) continue;
+
+        for (let i = 1; i < geom.length - 1; i++) {
+          const mid = geom[i];
+
+          // Walk backward at least 15m (up to 4 nodes) for clean incoming vector
+          let prevIdx = i - 1;
+          while (prevIdx > 0 && distanceMeters(geom[prevIdx].lat, geom[prevIdx].lon, mid.lat, mid.lon) < 15) {
+            prevIdx--;
+          }
+          // Walk forward at least 15m (up to 4 nodes) for clean outgoing vector
+          let nextIdx = i + 1;
+          while (nextIdx < geom.length - 1 && distanceMeters(mid.lat, mid.lon, geom[nextIdx].lat, geom[nextIdx].lon) < 15) {
+            nextIdx++;
+          }
+
+          const prevPt = geom[prevIdx];
+          const nextPt = geom[nextIdx];
+          if (
+            distanceMeters(prevPt.lat, prevPt.lon, mid.lat, mid.lon) < 10 ||
+            distanceMeters(mid.lat, mid.lon, nextPt.lat, nextPt.lon) < 10
+          ) {
+            continue;
+          }
+
+          const bIn = computeBearing(prevPt.lat, prevPt.lon, mid.lat, mid.lon);
+          const bOut = computeBearing(mid.lat, mid.lon, nextPt.lat, nextPt.lon);
+          const turnSigned = angleDiff(bOut, bIn);
+          const absTurn = Math.abs(turnSigned);
+
+          if (absTurn >= SHARP_CURVE_ANGLE_DEG && absTurn <= 165) {
+            // Avoid duplicate markers within 35m of another detected bend
+            const nearDup = detected.some((d) => distanceMeters(d.lat, d.lon, mid.lat, mid.lon) < 35);
+            if (!nearDup) {
+              detected.push({
+                id: `curve_${way.id}_${i}`,
+                lat: mid.lat,
+                lon: mid.lon,
+                bIn,
+                bOut,
+                turnSigned,
+                angleDeg: absTurn,
+                direction: turnSigned > 0 ? 'right' : 'left',
+              });
+            }
+          }
+        }
+      }
+
+      return detected;
+    }
+
+    function setHazardData({ railways = [], schools = [], ways = [], explicitCurves = null }) {
+      cachedRailways = railways;
+      cachedSchools = schools;
+      cachedRoadWays = ways;
+      cachedCurves = explicitCurves || extractSharpCurvesFromWays(ways);
+
+      MiniMapEngine.renderHazards(cachedRailways, cachedSchools);
+      MiniMapEngine.renderCurves(cachedCurves);
+    }
+
+    function triggerRailwayAlert(rail, distM = 180) {
+      const now = Date.now();
+      if (rail?.id) hazardCooldowns.set(rail.id, now);
+
+      AudioAlert.playCriticalChime();
+      showSafetyBanner({
+        icon: '🚂',
+        title: `RAILWAY CROSSING AHEAD (${Math.round(distM)}m)`,
+        subtitle: 'Caution! Railway crossing ahead. • අවවාදයයි! ඉදිරියෙන් දුම්රිය හරස් මාර්ගයක් ඇත.',
+        level: 'danger',
+        durationMs: 4200,
+      });
+
+      VoiceEngine.speakCritical(
+        'Caution! Railway crossing ahead.',
+        'අවවාදයයි! ඉදිරියෙන් දුම්රිය හරස් මාර්ගයක් ඇත.'
+      );
+    }
+
+    function triggerSchoolAlert(school, distM = 180) {
+      const now = Date.now();
+      if (school?.id) hazardCooldowns.set(school.id, now);
+
+      const label = school?.name ? `SCHOOL ZONE • ${school.name}` : 'SCHOOL ZONE AHEAD';
+      showSafetyBanner({
+        icon: '🏫',
+        title: `${label} (${Math.round(distM)}m)`,
+        subtitle: 'School zone ahead. • ඉදිරියෙන් පාසල් කලාපයක් ඇත.',
+        level: 'warn',
+        durationMs: 3800,
+      });
+
+      VoiceEngine.speakWarning(
+        'School zone ahead.',
+        'ඉදිරියෙන් පාසල් කලාපයක් ඇත.'
+      );
+    }
+
+    function triggerSharpCurveAlert(curve, side = 'right', distM = 165) {
+      const now = Date.now();
+      if (curve?.id) hazardCooldowns.set(curve.id, now);
+      lastCurveGlobalAlert = now;
+
+      state.activeCurveSide = side;
+      state.activeCurveUntil = now + 4200;
+
+      const dirUpper = side === 'left' ? 'LEFT' : 'RIGHT';
+      const icon = side === 'left' ? '↩️' : '↪️';
+      const angleTag = curve?.angleDeg ? ` ${Math.round(curve.angleDeg)}°` : '';
+
+      AudioAlert.playCriticalChime();
+      showSafetyBanner({
+        icon,
+        title: `SHARP ${dirUpper} CURVE AHEAD${angleTag} (${Math.round(distM)}m)`,
+        subtitle: 'Caution! Sharp curve ahead. • අවවාදයයි! ඉදිරියෙන් තියුණු වංගුවක් ඇත.',
+        level: 'warn',
+        durationMs: 4000,
+      });
+
+      const enVoice = side === 'left'
+        ? 'Caution! Sharp left curve ahead.'
+        : side === 'right'
+          ? 'Caution! Sharp right curve ahead.'
+          : 'Caution! Sharp curve ahead.';
+
+      VoiceEngine.speakWarning(
+        enVoice,
+        'අවවාදයයි! ඉදිරියෙන් තියුණු වංගුවක් ඇත.'
+      );
+    }
+
+    function evaluate(lat, lon, headingDeg) {
+      if (!state.safetyEnabled || lat == null || lon == null) return;
+      const now = Date.now();
+
+      // 1. Railway Crossings within 200m ahead (Priority 1)
+      for (const rail of cachedRailways) {
+        const last = hazardCooldowns.get(rail.id) || 0;
+        if (now - last < HAZARD_COOLDOWN_MS) continue;
+        const dist = distanceMeters(lat, lon, rail.lat, rail.lon);
+        if (dist > HAZARD_ALERT_DISTANCE_M) continue;
+        const brg = computeBearing(lat, lon, rail.lat, rail.lon);
+        const rel = Math.abs(angleDiff(brg, headingDeg));
+        if (rel <= 75 || dist <= 45) {
+          triggerRailwayAlert(rail, dist);
+          return; // Priority 1 triggered; return immediately
+        }
+      }
+
+      // 2. Sharp Curves (> 45°) within 150m-200m ahead (Priority 2)
+      if (now - lastCurveGlobalAlert > 14000) {
+        for (const curve of cachedCurves) {
+          const last = hazardCooldowns.get(curve.id) || 0;
+          if (now - last < HAZARD_COOLDOWN_MS) continue;
+
+          const dist = distanceMeters(lat, lon, curve.lat, curve.lon);
+          if (dist < 18 || dist > HAZARD_ALERT_DISTANCE_M) continue;
+
+          const brgToCurve = computeBearing(lat, lon, curve.lat, curve.lon);
+          if (Math.abs(angleDiff(brgToCurve, headingDeg)) > 60) continue;
+
+          // Match road traversal direction to identify Left vs Right curve accurately
+          let curveSide = curve.direction;
+          if (curve.bIn != null && curve.bOut != null) {
+            const alignForward = Math.abs(angleDiff(curve.bIn, headingDeg));
+            const reverseIncoming = (curve.bOut + 180) % 360;
+            const alignReverse = Math.abs(angleDiff(reverseIncoming, headingDeg));
+
+            if (alignForward <= 65) {
+              curveSide = curve.turnSigned > 0 ? 'right' : 'left';
+            } else if (alignReverse <= 65) {
+              curveSide = curve.turnSigned > 0 ? 'left' : 'right';
+            } else {
+              continue; // Curve belongs to a cross street, not our path
+            }
+          }
+
+          triggerSharpCurveAlert(curve, curveSide, dist);
+          return;
+        }
+      }
+
+      // 3. School Zones within 200m ahead (Priority 2)
+      for (const school of cachedSchools) {
+        const last = hazardCooldowns.get(school.id) || 0;
+        if (now - last < HAZARD_COOLDOWN_MS) continue;
+        const dist = distanceMeters(lat, lon, school.lat, school.lon);
+        if (dist > HAZARD_ALERT_DISTANCE_M) continue;
+        const brg = computeBearing(lat, lon, school.lat, school.lon);
+        if (Math.abs(angleDiff(brg, headingDeg)) <= 70) {
+          triggerSchoolAlert(school, dist);
+          return;
+        }
+      }
+    }
+
+    function clearCooldowns() {
+      hazardCooldowns.clear();
+      lastCurveGlobalAlert = 0;
+    }
+
+    return {
+      setHazardData,
+      extractSharpCurvesFromWays,
+      evaluate,
+      triggerRailwayAlert,
+      triggerSchoolAlert,
+      triggerSharpCurveAlert,
+      clearCooldowns,
+    };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 11: Wikipedia REST Audio Facts Engine (Free Public API)
+     ------------------------------------------------------------------------ */
+  const WikiFacts = (() => {
+    const cache = new Map();
+
+    function extractOneSentence(extract) {
+      if (!extract) return '';
+      // Remove long parentheticals and grab the first clean sentence
+      const cleaned = extract.replace(/\s*\([^)]{12,}\)/g, '').replace(/\s+/g, ' ').trim();
+      const match = cleaned.match(/^[^.!?]+[.!?]/);
+      let sentence = match ? match[0].trim() : cleaned;
+      if (sentence.length > 185) {
+        sentence = `${sentence.slice(0, 180).trim()}...`;
+      }
+      return sentence;
+    }
+
+    async function fetchFactForPoi(poi) {
+      if (!state.settings.wikiFactsEnabled) return '';
+      if (!poi || !poi.name) return '';
+
+      const eligible =
+        poi.category === 'temple' ||
+        poi.category === 'historic' ||
+        poi.isTourismOrHistoric ||
+        Boolean(poi.wikiTitle);
+      if (!eligible) return '';
+
+      const rawTitle = (poi.wikiTitle || poi.name).replace(/^en:/i, '').trim();
+      const cacheKey = rawTitle.toLowerCase();
+      if (cache.has(cacheKey)) return cache.get(cacheKey);
+
+      const candidates = [rawTitle.replace(/\s+/g, '_')];
+      if (!rawTitle.toLowerCase().includes('sri lanka') && !poi.wikiTitle) {
+        candidates.push(`${rawTitle}, Sri Lanka`.replace(/\s+/g, '_'));
+      }
+
+      for (const slug of candidates) {
+        try {
+          const ctrl = new AbortController();
+          const timeoutId = setTimeout(() => ctrl.abort(), 3200);
+          const res = await fetch(
+            `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(slug)}`,
+            { signal: ctrl.signal }
+          );
+          clearTimeout(timeoutId);
+          if (!res.ok) continue;
+          const data = await res.json();
+          if (data.type === 'disambiguation' || !data.extract) continue;
+          const fact = extractOneSentence(data.extract);
+          if (fact) {
+            cache.set(cacheKey, fact);
+            return fact;
+          }
+        } catch (_) {
+          // Offline or timeout — try next candidate or fallback
+        }
+      }
+
+      const fallback = poi.wikiFallback || '';
+      cache.set(cacheKey, fallback);
+      return fallback;
+    }
+
+    return { fetchFactForPoi };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 12: Custom "My Pins" Manager (localStorage + 200m Proximity Alert)
+     ------------------------------------------------------------------------ */
+  const MyPinsEngine = (() => {
+    const TAG_INFO = {
+      food: { icon: '🍜', label: 'Good Food', si: 'හොඳ ආහාර ස්ථානයක්' },
+      shortcut: { icon: '🔀', label: 'Shortcut', si: 'කෙටි මාර්ගයක්' },
+      caution: { icon: '⚠️', label: 'Caution / Checkpoint', si: 'අවධානය යොමු කළ යුතු ස්ථානයක්' },
+    };
+
+    let pins = loadPins();
+    const pinCooldowns = new Map();
+
+    function loadPins() {
+      try {
+        const raw = localStorage.getItem(PINS_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function persist() {
+      try {
+        localStorage.setItem(PINS_STORAGE_KEY, JSON.stringify(pins));
+      } catch (_) { /* ignore */ }
+      renderPinsUI();
+      MiniMapEngine.renderPins(pins);
+    }
+
+    function addPin(tag, note = '') {
+      if (state.lat == null || state.lon == null) {
+        showToast('Waiting for GPS fix (or start Demo Drive) to drop a pin', 2, 3400);
+        return null;
+      }
+
+      const info = TAG_INFO[tag] || TAG_INFO.caution;
+      const pin = {
+        id: `pin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        lat: state.lat,
+        lon: state.lon,
+        tag,
+        tagLabel: info.label,
+        note: note.trim(),
+        createdAt: Date.now(),
+      };
+
+      pins.unshift(pin);
+      // Avoid triggering immediately while still at the exact spot we just pinned
+      pinCooldowns.set(pin.id, Date.now() - PIN_COOLDOWN_MS + 25000);
+      persist();
+
+      showToast(`${info.icon} Pinned "${pin.note || info.label}" at ${pin.lat.toFixed(4)}, ${pin.lon.toFixed(4)}`, 3, 3500);
+      return pin;
+    }
+
+    function deletePin(id) {
+      pins = pins.filter((p) => p.id !== id);
+      pinCooldowns.delete(id);
+      persist();
+    }
+
+    function getPins() {
+      return pins;
+    }
+
+    function renderPinsUI() {
+      dom.savedPinsCount.textContent = pins.length;
+      if (!pins.length) {
+        dom.myPinsList.innerHTML =
+          '<div class="empty-clips">No saved pins yet. Tap 📌 Pin Spot on the HUD while driving.</div>';
+        return;
+      }
+
+      dom.myPinsList.innerHTML = '';
+      pins.forEach((pin) => {
+        const info = TAG_INFO[pin.tag] || TAG_INFO.caution;
+        const row = document.createElement('div');
+        row.className = 'pin-row';
+        row.innerHTML = `
+          <div class="clip-meta">
+            <div class="clip-title">${info.icon} ${pin.note || info.label}</div>
+            <div class="clip-sub">${info.label} • ${pin.lat.toFixed(4)}, ${pin.lon.toFixed(4)}</div>
+          </div>
+          <button class="pin-row-del">Delete</button>
+        `;
+        row.querySelector('.pin-row-del').addEventListener('click', () => deletePin(pin.id));
+        dom.myPinsList.appendChild(row);
+      });
+    }
+
+    function evaluateProximity(lat, lon, headingDeg) {
+      if (!pins.length || lat == null || lon == null) return;
+      const now = Date.now();
+
+      for (const pin of pins) {
+        const last = pinCooldowns.get(pin.id) || 0;
+        if (now - last < PIN_COOLDOWN_MS) continue;
+
+        const dist = distanceMeters(lat, lon, pin.lat, pin.lon);
+        if (dist > HAZARD_ALERT_DISTANCE_M) continue;
+
+        const brg = computeBearing(lat, lon, pin.lat, pin.lon);
+        const { side } = classifyRelativeDirection(brg, headingDeg);
+        if (side === 'behind' && dist > 35) continue;
+
+        pinCooldowns.set(pin.id, now);
+        const info = TAG_INFO[pin.tag] || TAG_INFO.caution;
+        const title = pin.note ? `${info.label}: ${pin.note}` : info.label;
+        const enPhrase = `Approaching your saved pin: ${title}.`;
+        const siPhrase = `ඔබ සුරකින ලද ${info.si} ඉදිරියෙන් ඇත.`;
+
+        TourGuideEngine.showPoiCard(
+          side === 'behind' ? 'ahead' : side,
+          { name: title },
+          dist,
+          siPhrase,
+          { icon: info.icon, en: 'My Pin' }
+        );
+        VoiceEngine.speakInfo(enPhrase, siPhrase);
+        break;
+      }
+    }
+
+    function init() {
+      renderPinsUI();
+      MiniMapEngine.renderPins(pins);
+    }
+
+    return { init, addPin, deletePin, getPins, evaluateProximity, renderPinsUI };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 13: Trip Summary, Fuel Estimator & .GPX Exporter
+     ------------------------------------------------------------------------ */
+  const TripLogger = (() => {
+    let tripStartTime = null;
+    let totalDistanceM = 0;
+    let trackPoints = [];
+    let lastPt = null;
+
+    function recordPoint(lat, lon, speedKmh) {
+      if (lat == null || lon == null) return;
+      const now = Date.now();
+      if (!tripStartTime) tripStartTime = now;
+
+      if (!lastPt) {
+        lastPt = { lat, lon, time: now };
+        trackPoints.push({ lat, lon, time: now, speedKmh });
+        updateUI();
+        return;
+      }
+
+      const dist = distanceMeters(lastPt.lat, lastPt.lon, lat, lon);
+      const dtSec = Math.max(0.1, (now - lastPt.time) / 1000);
+      // Filter stationary jitter (< 4m) and impossible GPS jumps (> 90 m/s)
+      if (dist >= 4 && dist / dtSec < 95) {
+        totalDistanceM += dist;
+        lastPt = { lat, lon, time: now };
+        trackPoints.push({ lat, lon, time: now, speedKmh });
+        if (trackPoints.length > 5000) {
+          trackPoints = trackPoints.slice(-5000);
+        }
+        updateUI();
+      }
+    }
+
+    function updateUI() {
+      const distKm = totalDistanceM / 1000;
+      const elapsedSec = tripStartTime ? (Date.now() - tripStartTime) / 1000 : 0;
+      const avgSpeedKmh = elapsedSec > 5 ? distKm / (elapsedSec / 3600) : 0;
+
+      const kmPerL = Math.max(1, Number(state.settings.fuelEconomyKmL) || 12);
+      const priceLkr = Math.max(0, Number(state.settings.fuelPriceLkr) || 340);
+      const fuelL = distKm / kmPerL;
+      const costLkr = fuelL * priceLkr;
+
+      dom.tripMiniDist.textContent = `${distKm.toFixed(1)} km`;
+      dom.tripDistanceVal.textContent = `${distKm.toFixed(2)} km`;
+      dom.tripElapsedVal.textContent = formatElapsedHMS(elapsedSec);
+      dom.tripAvgSpeedVal.textContent = `${Math.round(avgSpeedKmh)} km/h`;
+      dom.tripFuelVal.textContent = `${fuelL.toFixed(2)} L`;
+      dom.tripCostVal.textContent = `LKR ${Math.round(costLkr).toLocaleString()}`;
+      dom.tripPointsVal.textContent = String(trackPoints.length);
+      dom.tripFuelMeta.textContent = `Rate: ${kmPerL} km/L • LKR ${priceLkr}/L (adjust in Settings ⚙️)`;
+    }
+
+    function reset() {
+      tripStartTime = null;
+      totalDistanceM = 0;
+      trackPoints = [];
+      lastPt = null;
+      MiniMapEngine.clearTrail();
+      updateUI();
+      showToast('Trip logger & map breadcrumb reset', 3, 2400);
+    }
+
+    function exportGPX() {
+      if (trackPoints.length === 0) {
+        showToast('No GPS trackpoints recorded yet — drive or start Demo Drive first', 2, 3400);
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const wptXml = MyPinsEngine.getPins()
+        .map((p) => {
+          const name = escapeXml(p.note || p.tagLabel || 'Saved Pin');
+          const desc = escapeXml(p.tagLabel || 'My Pin');
+          return `  <wpt lat="${p.lat.toFixed(6)}" lon="${p.lon.toFixed(6)}"><name>${name}</name><desc>${desc}</desc></wpt>`;
+        })
+        .join('\n');
+
+      const trkXml = trackPoints
+        .map((pt) => {
+          const tIso = new Date(pt.time).toISOString();
+          return `      <trkpt lat="${pt.lat.toFixed(6)}" lon="${pt.lon.toFixed(6)}"><time>${tIso}</time></trkpt>`;
+        })
+        .join('\n');
+
+      const gpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="LankaDrive AI" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>LankaDrive AI Trip ${nowIso.slice(0, 10)}</name>
+    <time>${nowIso}</time>
+  </metadata>
+${wptXml}
+  <trk>
+    <name>LankaDrive Route (${(totalDistanceM / 1000).toFixed(2)} km)</name>
+    <trkseg>
+${trkXml}
+    </trkseg>
+  </trk>
+</gpx>`;
+
+      const blob = new Blob([gpx], { type: 'application/gpx+xml' });
+      const filename = `LankaDrive_Trip_${formatTimestampFilename()}.gpx`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      showToast(`Exported ${filename} (${trackPoints.length} trackpoints)`, 3, 3800);
+    }
+
+    // Keep elapsed timer ticking smoothly while Trip modal is open
+    setInterval(() => {
+      if (tripStartTime && !dom.tripModal.classList.contains('hidden')) {
+        updateUI();
+      }
+    }, 1000);
+
+    return { recordPoint, updateUI, reset, exportGPX };
+  })();
+
+  /* ------------------------------------------------------------------------
+     Module 14: Real-Time GPS & OpenStreetMap Overpass Tour Guide
      ------------------------------------------------------------------------ */
   const TourGuideEngine = (() => {
     let watchId = null;
@@ -1329,46 +2853,18 @@
     let lastFetchTime = 0;
     let isFetching = false;
     let cachedPois = [];
-    const announcedCooldowns = new Map(); // poiId -> timestamp
+    const announcedCooldowns = new Map();
 
     const poiCardTimers = { left: null, right: null, ahead: null };
 
     const CATEGORY_MAP = {
-      police: {
-        icon: '🚔',
-        en: 'Police station',
-        siIndef: 'පොලිස් ස්ථානයක්',
-      },
-      hospital: {
-        icon: '🏥',
-        en: 'Hospital',
-        siIndef: 'රෝහලක්',
-      },
-      hotel: {
-        icon: '🏨',
-        en: 'Hotel',
-        siIndef: 'හෝටලයක්',
-      },
-      restaurant: {
-        icon: '🍽️',
-        en: 'Restaurant',
-        siIndef: 'ආපනශාලාවක්',
-      },
-      temple: {
-        icon: '🛕',
-        en: 'Temple',
-        siIndef: 'විහාරස්ථානයක්',
-      },
-      historic: {
-        icon: '🏛️',
-        en: 'Historical site',
-        siIndef: 'ඓතිහාසික ස්ථානයක්',
-      },
-      fuel: {
-        icon: '⛽',
-        en: 'Fuel station',
-        siIndef: 'ඉන්ධන පිරවුම්හලක්',
-      },
+      police: { icon: '🚔', en: 'Police station', siIndef: 'පොලිස් ස්ථානයක්' },
+      hospital: { icon: '🏥', en: 'Hospital', siIndef: 'රෝහලක්' },
+      hotel: { icon: '🏨', en: 'Hotel', siIndef: 'හෝටලයක්' },
+      restaurant: { icon: '🍽️', en: 'Restaurant', siIndef: 'ආපනශාලාවක්' },
+      temple: { icon: '🛕', en: 'Temple', siIndef: 'විහාරස්ථානයක්' },
+      historic: { icon: '🏛️', en: 'Historical site', siIndef: 'ඓතිහාසික ස්ථානයක්' },
+      fuel: { icon: '⛽', en: 'Fuel station', siIndef: 'ඉන්ධන පිරවුම්හලක්' },
     };
 
     function mapOsmElementToPoi(el) {
@@ -1384,7 +2880,7 @@
       else if (tags.tourism === 'hotel' || tags.tourism === 'guest_house' || tags.tourism === 'resort') category = 'hotel';
       else if (tags.amenity === 'restaurant' || tags.amenity === 'cafe' || tags.amenity === 'fast_food') category = 'restaurant';
       else if (tags.amenity === 'place_of_worship') category = 'temple';
-      else if (tags.historic || tags.tourism === 'attraction') category = 'historic';
+      else if (tags.historic || tags.tourism) category = 'historic';
 
       if (!category) return null;
 
@@ -1393,12 +2889,17 @@
         name: tags['name:en'] || tags.name || '',
         nameSi: tags['name:si'] || '',
         category,
+        isTourismOrHistoric: Boolean(tags.tourism || tags.historic),
+        wikiTitle: tags.wikipedia || '',
         lat,
         lon,
       };
     }
 
-    async function fetchOverpassPois(lat, lon) {
+    /**
+     * Single combined Overpass query for POIs, Railway Crossings, School Zones & Road Geometry.
+     */
+    async function fetchOverpassData(lat, lon) {
       if (isFetching) return;
       isFetching = true;
       lastFetchTime = Date.now();
@@ -1406,13 +2907,16 @@
 
       const r = OVERPASS_RADIUS_M;
       const query = `
-[out:json][timeout:10];
+[out:json][timeout:12];
 (
-  nwr["amenity"~"^(police|hospital|clinic|restaurant|cafe|fast_food|place_of_worship|fuel)$"](around:${r},${lat},${lon});
-  nwr["tourism"~"^(hotel|guest_house|resort|attraction)$"](around:${r},${lat},${lon});
+  nwr["amenity"~"^(police|hospital|clinic|restaurant|cafe|fast_food|place_of_worship|fuel|school)$"](around:${r},${lat},${lon});
+  nwr["tourism"~"^(hotel|guest_house|resort|attraction|museum|monument|viewpoint)$"](around:${r},${lat},${lon});
   nwr["historic"](around:${r},${lat},${lon});
+  node["railway"="level_crossing"](around:${r},${lat},${lon});
 );
-out center 40;
+out center 55;
+way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential)$"](around:320,${lat},${lon});
+out geom 35;
       `.trim();
 
       try {
@@ -1423,25 +2927,63 @@ out center 40;
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
-        const parsed = (json.elements || []).map(mapOsmElementToPoi).filter(Boolean);
-        cachedPois = parsed;
+        const elements = json.elements || [];
+
+        const pois = [];
+        const railways = [];
+        const schools = [];
+        const ways = [];
+
+        for (const el of elements) {
+          const tags = el.tags || {};
+          if (el.type === 'way' && tags.highway && Array.isArray(el.geometry)) {
+            ways.push(el);
+            continue;
+          }
+          const eLat = el.lat ?? el.center?.lat;
+          const eLon = el.lon ?? el.center?.lon;
+          if (eLat == null || eLon == null) continue;
+
+          if (tags.railway === 'level_crossing') {
+            railways.push({
+              id: `rail_${el.id}`,
+              name: tags.name || 'Railway Crossing',
+              lat: eLat,
+              lon: eLon,
+            });
+          } else if (tags.amenity === 'school') {
+            schools.push({
+              id: `school_${el.type}_${el.id}`,
+              name: tags['name:en'] || tags.name || 'School Zone',
+              lat: eLat,
+              lon: eLon,
+            });
+          } else {
+            const poi = mapOsmElementToPoi(el);
+            if (poi) pois.push(poi);
+          }
+        }
+
+        cachedPois = pois;
+        MiniMapEngine.renderPois(cachedPois);
+        RoadHazardEngine.setHazardData({ railways, schools, ways });
       } catch (_) {
-        // Silently keep previous cached POIs if offline or Overpass rate-limited
+        // Keep previous cached data if offline or Overpass rate-limited
       } finally {
         isFetching = false;
       }
     }
 
     function maybeQueryOverpass(lat, lon) {
-      if (state.demoMode) return; // Demo mode injects mock Sri Lankan POIs directly
+      if (state.demoMode) return;
       const now = Date.now();
       if (!lastFetchPos) {
-        fetchOverpassPois(lat, lon);
+        fetchOverpassData(lat, lon);
         return;
       }
       const moved = distanceMeters(lastFetchPos.lat, lastFetchPos.lon, lat, lon);
       if (moved >= OVERPASS_MIN_MOVE_M && now - lastFetchTime >= OVERPASS_MIN_INTERVAL_MS) {
-        fetchOverpassPois(lat, lon);
+        fetchOverpassData(lat, lon);
       }
     }
 
@@ -1482,8 +3024,8 @@ out center 40;
       return { enPhrase, siPhrase, cat, displayName };
     }
 
-    function showPoiCard(side, poi, distMeters, siPhrase, cat) {
-      const durationMs = 6200;
+    function showPoiCard(side, poi, distMeters, siPhrase, cat, wikiFact = '') {
+      const durationMs = wikiFact ? 7600 : 6200;
       const distStr = `${Math.max(5, Math.round(distMeters))}m`;
       const title = poi.name || cat.en;
 
@@ -1495,11 +3037,23 @@ out center 40;
         barEl.style.transform = 'scaleX(0)';
       };
 
+      const applyWiki = (wikiEl) => {
+        if (!wikiEl) return;
+        if (wikiFact) {
+          wikiEl.textContent = `📖 ${wikiFact}`;
+          wikiEl.classList.remove('hidden');
+        } else {
+          wikiEl.textContent = '';
+          wikiEl.classList.add('hidden');
+        }
+      };
+
       if (side === 'left') {
         dom.poiLeftIcon.textContent = cat.icon;
         dom.poiLeftName.textContent = title;
         dom.poiLeftMeta.textContent = `${cat.en} • ${distStr}`;
         dom.poiLeftSi.textContent = siPhrase;
+        applyWiki(dom.poiLeftWiki);
         dom.poiLeftCard.classList.remove('hidden');
         animateProgress(dom.poiLeftProgress);
         clearTimeout(poiCardTimers.left);
@@ -1509,6 +3063,7 @@ out center 40;
         dom.poiRightName.textContent = title;
         dom.poiRightMeta.textContent = `${cat.en} • ${distStr}`;
         dom.poiRightSi.textContent = siPhrase;
+        applyWiki(dom.poiRightWiki);
         dom.poiRightCard.classList.remove('hidden');
         animateProgress(dom.poiRightProgress);
         clearTimeout(poiCardTimers.right);
@@ -1517,6 +3072,7 @@ out center 40;
         dom.poiAheadIcon.textContent = cat.icon;
         dom.poiAheadName.textContent = title;
         dom.poiAheadMeta.textContent = `${cat.en} • ${distStr}`;
+        applyWiki(dom.poiAheadWiki);
         dom.poiAheadCard.classList.remove('hidden');
         animateProgress(dom.poiAheadProgress);
         clearTimeout(poiCardTimers.ahead);
@@ -1524,12 +3080,23 @@ out center 40;
       }
     }
 
-    function announcePoi(poi, side, distMeters) {
+    async function announcePoi(poi, side, distMeters) {
       const now = Date.now();
       announcedCooldowns.set(poi.id, now);
       const { enPhrase, siPhrase, cat } = buildBilingualPoiPhrases(poi, side);
-      showPoiCard(side, poi, distMeters, siPhrase, cat);
-      VoiceEngine.speakTourGuide(enPhrase, siPhrase);
+
+      // Show card right away, then enrich with Wikipedia 1-sentence fact if enabled & eligible
+      showPoiCard(side, poi, distMeters, siPhrase, cat, '');
+
+      let wikiFact = '';
+      if (state.settings.wikiFactsEnabled) {
+        wikiFact = await WikiFacts.fetchFactForPoi(poi);
+        if (wikiFact) {
+          showPoiCard(side, poi, distMeters, siPhrase, cat, wikiFact);
+        }
+      }
+
+      VoiceEngine.speakInfo(enPhrase, siPhrase, wikiFact);
     }
 
     function evaluateNearbyPois(lat, lon, heading, poiList = cachedPois) {
@@ -1581,10 +3148,12 @@ out center 40;
         dom.gpsPill.classList.add('status-searching');
         dom.gpsStatusText.textContent = 'GPS Wait';
       }
+
+      SpeedMonitor.evaluate(state.speedKmh);
     }
 
     function handleGpsSuccess(position) {
-      if (state.demoMode) return; // Demo simulator drives telemetry while active
+      if (state.demoMode) return;
 
       const { latitude, longitude, speed, heading, accuracy } = position.coords;
       const now = Date.now();
@@ -1615,7 +3184,11 @@ out center 40;
       state.gpsStatus = 'live';
 
       updateTelemetryUI();
+      TripLogger.recordPoint(latitude, longitude, state.speedKmh);
+      MiniMapEngine.updatePosition(latitude, longitude, state.headingDeg, true);
       maybeQueryOverpass(latitude, longitude);
+      RoadHazardEngine.evaluate(latitude, longitude, state.headingDeg);
+      MyPinsEngine.evaluateProximity(latitude, longitude, state.headingDeg);
       evaluateNearbyPois(latitude, longitude, state.headingDeg);
     }
 
@@ -1649,13 +3222,15 @@ out center 40;
       startGPS,
       evaluateNearbyPois,
       announcePoi,
+      showPoiCard,
       updateTelemetryUI,
       clearCooldowns,
     };
   })();
 
   /* ------------------------------------------------------------------------
-     Module 8: Demo Drive Mode Simulator (Sri Lankan Coastal Galle Rd Route)
+     Module 15: Upgraded Curved-Route Demo Drive Mode Simulator
+     (Colombo Coastal & City Route w/ Railway, Sharp Curve, Speed & Wiki POIs)
      ------------------------------------------------------------------------ */
   const DemoEngine = (() => {
     const ctx = dom.demoCanvas.getContext('2d');
@@ -1664,26 +3239,86 @@ out center 40;
     let roadScroll = 0;
     let progressDistM = 0;
     let swayOffset = 0;
-    let hazardAnim = null; // { progress: 0..1 }
-    let driftAnim = null;  // { side: 'left'|'right', progress: 0..1 }
-    let nextAutoEventAt = 0;
+    let hazardAnim = null;
+    let driftAnim = null;
     let manualPoiCursor = 0;
 
-    // Route starts near Colombo Fort heading South (~172°) down Galle Road
-    const START_LAT = 6.9318;
-    const START_LON = 79.8442;
-    const ROUTE_HEADING = 172; // South-Southeast along Galle Road
-    const ROUTE_LENGTH_M = 1700;
+    // Realistic curved Sri Lankan Colombo route with a genuine ~68° sharp curve
+    const DEMO_WAYPOINTS = [
+      { lat: 6.9322, lon: 79.8440 }, // Colombo Fort
+      { lat: 6.9292, lon: 79.8445 }, // Galle Face Green North
+      { lat: 6.9262, lon: 79.8450 }, // Galle Face Hotel stretch
+      { lat: 6.9234, lon: 79.8456 }, // Approaching Kollupitiya bend
+      { lat: 6.9222, lon: 79.8482 }, // Sharp Left Turn (~68°) inland toward Slave Island / Beira
+      { lat: 6.9206, lon: 79.8505 }, // Coastal/Slave Island Railway Crossing stretch
+      { lat: 6.9178, lon: 79.8496 }, // Sharp Right Turn (~58°) South
+      { lat: 6.9148, lon: 79.8488 }, // School zone & Bambalapitiya stretch
+    ];
 
-    // Authentic Sri Lankan POIs placed naturally Left / Right along the route
+    // Precompute cumulative segment distances
+    const routeSegments = [];
+    let totalRouteLenM = 0;
+    for (let i = 0; i < DEMO_WAYPOINTS.length - 1; i++) {
+      const a = DEMO_WAYPOINTS[i];
+      const b = DEMO_WAYPOINTS[i + 1];
+      const len = distanceMeters(a.lat, a.lon, b.lat, b.lon);
+      const brg = computeBearing(a.lat, a.lon, b.lat, b.lon);
+      routeSegments.push({ a, b, startDist: totalRouteLenM, len, brg });
+      totalRouteLenM += len;
+    }
+
+    const MOCK_RAILWAYS = [
+      {
+        id: 'demo_rail_1',
+        name: 'Slave Island Coastal Railway Crossing',
+        lat: 6.9212,
+        lon: 79.8497,
+      },
+    ];
+
+    const MOCK_SCHOOLS = [
+      {
+        id: 'demo_school_1',
+        name: 'St. Thomas Prep School Zone',
+        lat: 6.9162,
+        lon: 79.8492,
+      },
+    ];
+
+    const MOCK_CURVES = [
+      {
+        id: 'demo_curve_1',
+        lat: 6.9234,
+        lon: 79.8456,
+        bIn: routeSegments[2].brg,
+        bOut: routeSegments[3].brg,
+        turnSigned: angleDiff(routeSegments[3].brg, routeSegments[2].brg),
+        angleDeg: Math.abs(angleDiff(routeSegments[3].brg, routeSegments[2].brg)),
+        direction: angleDiff(routeSegments[3].brg, routeSegments[2].brg) > 0 ? 'right' : 'left',
+      },
+      {
+        id: 'demo_curve_2',
+        lat: 6.9206,
+        lon: 79.8505,
+        bIn: routeSegments[4].brg,
+        bOut: routeSegments[5].brg,
+        turnSigned: angleDiff(routeSegments[5].brg, routeSegments[4].brg),
+        angleDeg: Math.abs(angleDiff(routeSegments[5].brg, routeSegments[4].brg)),
+        direction: angleDiff(routeSegments[5].brg, routeSegments[4].brg) > 0 ? 'right' : 'left',
+      },
+    ];
+
     const MOCK_POIS = [
       {
         id: 'demo_galle_face',
         name: 'Galle Face Hotel',
         nameSi: 'ගෝල් ෆේස් හෝටලය',
         category: 'hotel',
-        lat: 6.9296,
-        lon: 79.8453, // Left (East) when heading South
+        isTourismOrHistoric: true,
+        wikiTitle: 'Galle Face Hotel',
+        wikiFallback: 'Founded in 1864, Galle Face Hotel is one of the oldest and most iconic heritage hotels east of the Suez.',
+        lat: 6.9281,
+        lon: 79.8455, // Left when heading South
       },
       {
         id: 'demo_police',
@@ -1691,52 +3326,58 @@ out center 40;
         nameSi: 'පොලිස් ස්ථානය',
         category: 'police',
         useGenericPhrase: true,
-        lat: 6.9278,
-        lon: 79.8440, // Right (West) when heading South
+        lat: 6.9268,
+        lon: 79.8441, // Right when heading South
       },
       {
         id: 'demo_temple',
-        name: 'Gangaramaya Seema Malaka',
-        nameSi: 'සීමා මාලකය විහාරස්ථානය',
+        name: 'Gangaramaya Temple',
+        nameSi: 'ගංගාරාම විහාරස්ථානය',
         category: 'temple',
-        lat: 6.9255,
-        lon: 79.8461, // Left (East)
+        isTourismOrHistoric: true,
+        wikiTitle: 'Gangaramaya Temple',
+        wikiFallback: 'Gangaramaya Temple is one of the most important Buddhist temples in Colombo, blending Sri Lankan, Thai, Indian, and Chinese architecture.',
+        lat: 6.9228,
+        lon: 79.8473, // Left near Beira turn
       },
       {
         id: 'demo_fuel',
         name: 'Ceypetco Fuel Station',
         nameSi: 'සිපෙට්කෝ ඉන්ධන පිරවුම්හල',
         category: 'fuel',
-        lat: 6.9234,
-        lon: 79.8447, // Right (West)
+        lat: 6.9195,
+        lon: 79.8492,
       },
       {
         id: 'demo_hospital',
         name: 'Kollupitiya Medical Center',
         nameSi: 'කොල්ලුපිටිය වෛද්‍ය මධ්‍යස්ථානය',
         category: 'hospital',
-        lat: 6.9212,
-        lon: 79.8468, // Left (East)
+        lat: 6.9171,
+        lon: 79.8502,
       },
       {
         id: 'demo_restaurant',
         name: 'Ministry of Crab',
         nameSi: 'මිනිස්ට්‍රි ඔෆ් ක්‍රැබ් අවන්හල',
         category: 'restaurant',
-        lat: 6.9188,
-        lon: 79.8453, // Right (West)
+        lat: 6.9154,
+        lon: 79.8481,
       },
     ];
 
-    function offsetLatLon(lat, lon, headingDeg, distM) {
-      const R = 6371000;
-      const rad = (headingDeg * Math.PI) / 180;
-      const dLat = (distM * Math.cos(rad)) / R;
-      const dLon = (distM * Math.sin(rad)) / (R * Math.cos((lat * Math.PI) / 180));
-      return {
-        lat: lat + (dLat * 180) / Math.PI,
-        lon: lon + (dLon * 180) / Math.PI,
-      };
+    function sampleRouteAt(distM) {
+      let seg = routeSegments[routeSegments.length - 1];
+      for (const s of routeSegments) {
+        if (distM <= s.startDist + s.len) {
+          seg = s;
+          break;
+        }
+      }
+      const frac = clamp((distM - seg.startDist) / Math.max(1, seg.len), 0, 1);
+      const lat = seg.a.lat + (seg.b.lat - seg.a.lat) * frac;
+      const lon = seg.a.lon + (seg.b.lon - seg.a.lon) * frac;
+      return { lat, lon, heading: seg.brg };
     }
 
     function triggerSimulatedHazard() {
@@ -1746,8 +3387,17 @@ out center 40;
           if (state.demoMode && state.safetyEnabled) {
             VisionEngine.triggerCrossingHazard('SIM');
           }
-        }, 380);
+        }, 350);
       }
+    }
+
+    function triggerSimulatedRailway() {
+      RoadHazardEngine.triggerRailwayAlert(MOCK_RAILWAYS[0], 185);
+    }
+
+    function triggerSimulatedCurve() {
+      const c = MOCK_CURVES[0];
+      RoadHazardEngine.triggerSharpCurveAlert(c, c.direction || 'left', 165);
     }
 
     function triggerSimulatedDrift() {
@@ -1756,25 +3406,41 @@ out center 40;
       if (state.speedKmh <= LANE_DRIFT_MIN_SPEED_KMH) {
         state.speedKmh = 48;
         dom.demoSpeedSlider.value = '48';
+        dom.demoSpeedReadout.textContent = '48';
       }
       if (state.safetyEnabled) {
         setTimeout(() => {
           if (state.demoMode && state.safetyEnabled) {
             VisionEngine.triggerLaneDrift(side);
           }
-        }, 350);
+        }, 320);
       }
+    }
+
+    function triggerSimulatedSpeedBreach() {
+      const limit = Number(state.settings.speedLimitKmh) || 60;
+      const targetSpeed = clamp(limit + 18, 45, 120);
+      state.speedKmh = targetSpeed;
+      dom.demoSpeedSlider.value = String(targetSpeed);
+      dom.demoSpeedReadout.textContent = String(targetSpeed);
+      SpeedMonitor.resetCooldown();
+      TourGuideEngine.updateTelemetryUI();
     }
 
     function triggerNextPoiNow() {
       const poi = MOCK_POIS[manualPoiCursor % MOCK_POIS.length];
       manualPoiCursor++;
-      const poiBearing = computeBearing(state.lat ?? START_LAT, state.lon ?? START_LON, poi.lat, poi.lon);
-      let { side } = classifyRelativeDirection(poiBearing, ROUTE_HEADING);
+      const poiBearing = computeBearing(
+        state.lat ?? DEMO_WAYPOINTS[0].lat,
+        state.lon ?? DEMO_WAYPOINTS[0].lon,
+        poi.lat,
+        poi.lon
+      );
+      let { side } = classifyRelativeDirection(poiBearing, state.headingDeg);
       if (side === 'behind') {
         side = manualPoiCursor % 2 === 0 ? 'right' : 'left';
       }
-      TourGuideEngine.announcePoi(poi, side, 85 + Math.round(Math.random() * 45));
+      TourGuideEngine.announcePoi(poi, side, 80 + Math.round(Math.random() * 45));
     }
 
     function resizeDemoCanvas() {
@@ -1794,7 +3460,6 @@ out center 40;
 
       roadScroll = (roadScroll + speedMs * dtSec * 0.12) % 1;
 
-      // Lateral sway during lane drift animation
       if (driftAnim) {
         driftAnim.progress += dtSec * 0.45;
         const dir = driftAnim.side === 'left' ? 1 : -1;
@@ -1817,14 +3482,14 @@ out center 40;
       ctx.fillStyle = skyGrad;
       ctx.fillRect(0, 0, w, horizonY + 2);
 
-      // Subtle coastal horizon glow (Indian Ocean to the West/Right)
+      // Coastal sunset glow
       const glow = ctx.createRadialGradient(w * 0.78, horizonY, 10, w * 0.78, horizonY, w * 0.42);
       glow.addColorStop(0, 'rgba(255, 160, 72, 0.28)');
       glow.addColorStop(1, 'rgba(255, 160, 72, 0)');
       ctx.fillStyle = glow;
       ctx.fillRect(0, 0, w, horizonY + 10);
 
-      // Ground / Roadside shoulders
+      // Ground
       const groundGrad = ctx.createLinearGradient(0, horizonY, 0, h);
       groundGrad.addColorStop(0, '#0b1220');
       groundGrad.addColorStop(1, '#070b14');
@@ -1847,7 +3512,7 @@ out center 40;
       ctx.closePath();
       ctx.fill();
 
-      // Solid white roadside lane markings
+      // White roadside lines
       ctx.strokeStyle = 'rgba(235, 245, 255, 0.72)';
       ctx.lineWidth = 3;
       ctx.beginPath();
@@ -1857,7 +3522,7 @@ out center 40;
       ctx.lineTo(w * 0.5 + roadHalfBot * 0.86 + swayOffset, h);
       ctx.stroke();
 
-      // Moving center dashed road lines + streetlamp posts
+      // Moving center dashes & streetlamps
       const segCount = 10;
       for (let i = 0; i < segCount; i++) {
         const z0 = ((i + roadScroll) % segCount) / segCount;
@@ -1870,7 +3535,6 @@ out center 40;
         const x0 = vanishX + swayOffset * p0;
         const x1 = vanishX + swayOffset * p1;
 
-        // Center amber dash
         ctx.strokeStyle = `rgba(255, 196, 60, ${0.25 + p0 * 0.7})`;
         ctx.lineWidth = 1.5 + p0 * 6;
         ctx.beginPath();
@@ -1878,23 +3542,17 @@ out center 40;
         ctx.lineTo(x1, y1);
         ctx.stroke();
 
-        // Roadside streetlamp & palm silhouettes
         const sideOffset = (roadHalfTop + (roadHalfBot - roadHalfTop) * p0) * 1.15;
         const poleH = 12 + p0 * 110;
         ctx.strokeStyle = `rgba(140, 175, 220, ${0.15 + p0 * 0.4})`;
         ctx.lineWidth = 1 + p0 * 2.5;
-        // Left lamp
         ctx.beginPath();
         ctx.moveTo(x0 - sideOffset, y0);
         ctx.lineTo(x0 - sideOffset, y0 - poleH);
-        ctx.stroke();
-        // Right lamp
-        ctx.beginPath();
         ctx.moveTo(x0 + sideOffset, y0);
         ctx.lineTo(x0 + sideOffset, y0 - poleH);
         ctx.stroke();
 
-        // Lamp glow
         const lampR = 2 + p0 * 8;
         ctx.fillStyle = `rgba(255, 220, 140, ${0.25 + p0 * 0.65})`;
         ctx.beginPath();
@@ -1903,7 +3561,7 @@ out center 40;
         ctx.fill();
       }
 
-      // Animated Crossing Hazard Silhouette (Pedestrian / Vehicle entering center danger zone)
+      // Animated Crossing Hazard Silhouette
       if (hazardAnim) {
         hazardAnim.progress += dtSec * 0.42;
         const p = hazardAnim.progress;
@@ -1915,11 +3573,9 @@ out center 40;
         ctx.translate(hx, hy);
         ctx.scale(scale, scale);
 
-        // Glowing warning silhouette (Tuk-tuk / crossing obstacle)
         ctx.fillStyle = '#ff3d5a';
         ctx.shadowColor = '#ff1744';
         ctx.shadowBlur = 18;
-        // Body
         ctx.beginPath();
         if (typeof ctx.roundRect === 'function') {
           ctx.roundRect(-34, -46, 68, 44, 10);
@@ -1927,10 +3583,8 @@ out center 40;
           ctx.rect(-34, -46, 68, 44);
         }
         ctx.fill();
-        // Roof
         ctx.fillStyle = '#ff8a9f';
         ctx.fillRect(-26, -54, 52, 10);
-        // Headlight
         ctx.fillStyle = '#fff59d';
         ctx.beginPath();
         ctx.arc(28, -22, 7, 0, Math.PI * 2);
@@ -1951,32 +3605,28 @@ out center 40;
 
       const speedMs = state.speedKmh / 3.6;
       progressDistM += speedMs * dtSec;
-      if (progressDistM > ROUTE_LENGTH_M) {
+      if (progressDistM > totalRouteLenM) {
         progressDistM = 0;
         TourGuideEngine.clearCooldowns();
+        RoadHazardEngine.clearCooldowns();
+        MiniMapEngine.clearTrail();
       }
 
-      const pos = offsetLatLon(START_LAT, START_LON, ROUTE_HEADING, progressDistM);
-      state.lat = pos.lat;
-      state.lon = pos.lon;
-      state.headingDeg = ROUTE_HEADING;
+      const sample = sampleRouteAt(progressDistM);
+      // Smoothly interpolate vehicle heading for natural Heading-Up map rotation
+      const hDiff = angleDiff(sample.heading, state.headingDeg);
+      state.headingDeg = (state.headingDeg + hDiff * Math.min(1, dtSec * 3.5) + 360) % 360;
+      state.lat = sample.lat;
+      state.lon = sample.lon;
       state.gpsStatus = 'demo';
 
-      dom.demoCoords.textContent = `${pos.lat.toFixed(4)}, ${pos.lon.toFixed(4)}`;
+      dom.demoCoords.textContent = `${sample.lat.toFixed(4)}, ${sample.lon.toFixed(4)}`;
       TourGuideEngine.updateTelemetryUI();
-      TourGuideEngine.evaluateNearbyPois(pos.lat, pos.lon, ROUTE_HEADING, MOCK_POIS);
-
-      // Periodic automatic safety demo event every ~18s
-      if (timestamp > nextAutoEventAt) {
-        nextAutoEventAt = timestamp + 18000;
-        if (state.safetyEnabled) {
-          if (Math.random() > 0.45) {
-            triggerSimulatedHazard();
-          } else {
-            triggerSimulatedDrift();
-          }
-        }
-      }
+      TripLogger.recordPoint(sample.lat, sample.lon, state.speedKmh);
+      MiniMapEngine.updatePosition(sample.lat, sample.lon, state.headingDeg, true);
+      RoadHazardEngine.evaluate(sample.lat, sample.lon, state.headingDeg);
+      MyPinsEngine.evaluateProximity(sample.lat, sample.lon, state.headingDeg);
+      TourGuideEngine.evaluateNearbyPois(sample.lat, sample.lon, state.headingDeg, MOCK_POIS);
 
       drawRoadScene(dtSec);
       rafId = requestAnimationFrame(step);
@@ -1987,8 +3637,24 @@ out center 40;
       progressDistM = 0;
       lastFrameTime = 0;
       state.speedKmh = Number(dom.demoSpeedSlider.value) || 48;
+      dom.demoSpeedReadout.textContent = String(state.speedKmh);
+      state.headingDeg = routeSegments[0].brg;
+      state.lat = DEMO_WAYPOINTS[0].lat;
+      state.lon = DEMO_WAYPOINTS[0].lon;
       state.gpsStatus = 'demo';
+
       TourGuideEngine.clearCooldowns();
+      RoadHazardEngine.clearCooldowns();
+      MiniMapEngine.clearTrail();
+
+      // Populate Mini-Map & Hazard Engine with Demo Sri Lankan POIs, Railway, School & Sharp Curves
+      MiniMapEngine.renderPois(MOCK_POIS);
+      RoadHazardEngine.setHazardData({
+        railways: MOCK_RAILWAYS,
+        schools: MOCK_SCHOOLS,
+        explicitCurves: MOCK_CURVES,
+      });
+      MiniMapEngine.updatePosition(state.lat, state.lon, state.headingDeg, true);
 
       dom.cameraPlaceholder.classList.add('hidden');
       dom.demoCanvas.classList.remove('hidden');
@@ -2000,9 +3666,7 @@ out center 40;
       VisionEngine.resetBaselines();
       WakeLockManager.request();
 
-      nextAutoEventAt = performance.now() + 9500;
-      showToast('Demo Drive Active • Galle Rd, Colombo (Tap Hazard/Drift/POI anytime)', 2, 4200);
-
+      showToast('Demo Drive Active • Colombo Coastal Route (Auto + Manual Triggers Ready)', 3, 4200);
       rafId = requestAnimationFrame(step);
     }
 
@@ -2031,13 +3695,16 @@ out center 40;
       start,
       stop,
       triggerSimulatedHazard,
+      triggerSimulatedRailway,
+      triggerSimulatedCurve,
       triggerSimulatedDrift,
+      triggerSimulatedSpeedBreach,
       triggerNextPoiNow,
     };
   })();
 
   /* ------------------------------------------------------------------------
-     Module 9: Camera Stream Controller (Rear Road / Front Driver Monitor)
+     Module 16: Camera Stream Controller (Rear Road / Front Driver Monitor)
      ------------------------------------------------------------------------ */
   const CameraController = (() => {
     async function startCamera(facing = state.facingMode) {
@@ -2123,7 +3790,7 @@ out center 40;
           nextFacing === 'user'
             ? 'Switched to Driver Monitor Mode (Front Camera)'
             : 'Switched to Road View Mode (Rear Camera)',
-          2,
+          3,
           3000
         );
       }
@@ -2133,7 +3800,7 @@ out center 40;
   })();
 
   /* ------------------------------------------------------------------------
-     Calibration & UI Event Bindings
+     Settings, Calibration & UI Event Bindings
      ------------------------------------------------------------------------ */
   function syncCalibrationInputs() {
     dom.calibHorizon.value = state.calib.horizonPct;
@@ -2149,6 +3816,25 @@ out center 40;
     dom.calibSensitivityVal.textContent = ['', 'Low', 'Med', 'High'][state.calib.sensitivity] || 'Med';
   }
 
+  function syncSettingsInputs() {
+    SpeedMonitor.syncUI();
+    dom.settingWikiEnabled.checked = state.settings.wikiFactsEnabled;
+    dom.settingImpactEnabled.checked = state.settings.impactLockEnabled;
+    dom.settingFuelEconomy.value = state.settings.fuelEconomyKmL;
+    dom.settingFuelPrice.value = state.settings.fuelPriceLkr;
+    TripLogger.updateUI();
+  }
+
+  function openSettingsModal() {
+    const isHidden = dom.settingsModal.classList.contains('hidden');
+    closeAllModals(isHidden ? dom.settingsModal : null);
+    dom.settingsModal.classList.toggle('hidden', !isHidden);
+    dom.btnSettings.classList.toggle('active', isHidden);
+    if (isHidden) {
+      MyPinsEngine.renderPinsUI();
+    }
+  }
+
   function bindEvents() {
     // Initial overlay buttons
     dom.btnInitCamera.addEventListener('click', () => {
@@ -2160,14 +3846,33 @@ out center 40;
     });
 
     // Top bar controls
+    dom.speedLimitBadge.addEventListener('click', () => {
+      closeAllModals(dom.settingsModal);
+      dom.settingsModal.classList.remove('hidden');
+      dom.btnSettings.classList.add('active');
+      dom.settingSpeedLimit.focus();
+    });
+
+    dom.btnTripPanel.addEventListener('click', () => {
+      const isHidden = dom.tripModal.classList.contains('hidden');
+      closeAllModals(isHidden ? dom.tripModal : null);
+      dom.tripModal.classList.toggle('hidden', !isHidden);
+      if (isHidden) TripLogger.updateUI();
+    });
+
+    dom.btnCloseTrip.addEventListener('click', () => {
+      dom.tripModal.classList.add('hidden');
+    });
+
     dom.btnCameraMode.addEventListener('click', () => {
       CameraController.toggleCameraMode();
     });
 
     dom.btnCalibrate.addEventListener('click', () => {
-      dom.clipsModal.classList.add('hidden');
-      const open = dom.calibrationPanel.classList.toggle('hidden');
-      dom.btnCalibrate.classList.toggle('active', !open);
+      const isHidden = dom.calibrationPanel.classList.contains('hidden');
+      closeAllModals(isHidden ? dom.calibrationPanel : null);
+      dom.calibrationPanel.classList.toggle('hidden', !isHidden);
+      dom.btnCalibrate.classList.toggle('active', isHidden);
     });
 
     dom.btnCloseCalib.addEventListener('click', () => {
@@ -2175,11 +3880,37 @@ out center 40;
       dom.btnCalibrate.classList.remove('active');
     });
 
+    dom.btnMirrorHud.addEventListener('click', () => {
+      state.mirrorHudMode = !state.mirrorHudMode;
+      dom.app.classList.toggle('mirror-hud', state.mirrorHudMode);
+      dom.btnMirrorHud.classList.toggle('active', state.mirrorHudMode);
+      showToast(
+        state.mirrorHudMode
+          ? 'Windshield Reflection HUD On (Mirrored for Night Projection)'
+          : 'Standard HUD Orientation Restored',
+        3,
+        2600
+      );
+    });
+
+    dom.btnSettings.addEventListener('click', openSettingsModal);
+
+    dom.btnCloseSettings.addEventListener('click', () => {
+      dom.settingsModal.classList.add('hidden');
+      dom.btnSettings.classList.remove('active');
+    });
+
+    dom.btnOpenTripFromSettings.addEventListener('click', () => {
+      closeAllModals(dom.tripModal);
+      dom.tripModal.classList.remove('hidden');
+      TripLogger.updateUI();
+    });
+
     dom.btnClipsDrawer.addEventListener('click', async () => {
-      dom.calibrationPanel.classList.add('hidden');
-      dom.btnCalibrate.classList.remove('active');
-      await ClipStore.refreshClipsUI();
-      dom.clipsModal.classList.toggle('hidden');
+      const isHidden = dom.clipsModal.classList.contains('hidden');
+      closeAllModals(isHidden ? dom.clipsModal : null);
+      if (isHidden) await ClipStore.refreshClipsUI();
+      dom.clipsModal.classList.toggle('hidden', !isHidden);
     });
 
     dom.btnCloseClips.addEventListener('click', () => {
@@ -2193,7 +3924,7 @@ out center 40;
       const idx = (order.indexOf(state.langMode) + 1) % order.length;
       state.langMode = order[idx];
       dom.langLabel.textContent = labels[state.langMode];
-      showToast(`Voice Language: ${labels[state.langMode]}`, 2, 2200);
+      showToast(`Voice Language: ${labels[state.langMode]}`, 3, 2200);
     });
 
     // Dark HUD Battery-Saver Toggle
@@ -2205,10 +3936,106 @@ out center 40;
       dom.darkHudIcon.textContent = state.darkHudMode ? '🖤' : '🌙';
       showToast(
         state.darkHudMode ? 'Dark HUD Battery-Saver On (Vision & REC active)' : 'Live Video HUD Restored',
-        2,
+        3,
         2400
       );
     });
+
+    // Mini-Map Controls
+    dom.btnMapOrientation.addEventListener('click', () => MiniMapEngine.toggleOrientation());
+    dom.btnMapExpand.addEventListener('click', () => MiniMapEngine.toggleExpand());
+    dom.btnMapToggle.addEventListener('click', () => MiniMapEngine.setCollapsed(true));
+    dom.btnMapRestore.addEventListener('click', () => MiniMapEngine.setCollapsed(false));
+
+    // Thumb-Friendly "Pin Spot" HUD Button & Quick Tag Popover
+    dom.btnPinSpot.addEventListener('click', () => {
+      const isHidden = dom.pinPopover.classList.contains('hidden');
+      closeAllModals(isHidden ? dom.pinPopover : null);
+      dom.pinPopover.classList.toggle('hidden', !isHidden);
+    });
+
+    dom.btnClosePinPop.addEventListener('click', () => {
+      dom.pinPopover.classList.add('hidden');
+    });
+
+    dom.pinPopover.querySelectorAll('.pin-tag-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tag = btn.dataset.pinTag;
+        const note = dom.pinNoteInput.value || '';
+        const saved = MyPinsEngine.addPin(tag, note);
+        if (saved) {
+          dom.pinNoteInput.value = '';
+          dom.pinPopover.classList.add('hidden');
+        }
+      });
+    });
+
+    // Settings Controls
+    dom.settingSpeedAlertEnabled.addEventListener('change', (e) => {
+      state.settings.speedAlertEnabled = e.target.checked;
+      saveSettings();
+      SpeedMonitor.syncUI();
+      SpeedMonitor.evaluate(state.speedKmh);
+    });
+
+    dom.speedPresetChips.querySelectorAll('.preset-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.settings.speedLimitKmh = Number(btn.dataset.speed);
+        saveSettings();
+        SpeedMonitor.syncUI();
+        SpeedMonitor.resetCooldown();
+        SpeedMonitor.evaluate(state.speedKmh);
+        showToast(`Speed Limit set to ${state.settings.speedLimitKmh} km/h`, 3, 2200);
+      });
+    });
+
+    dom.settingSpeedLimit.addEventListener('change', (e) => {
+      const val = clamp(Number(e.target.value) || 60, 20, 160);
+      state.settings.speedLimitKmh = val;
+      saveSettings();
+      SpeedMonitor.syncUI();
+      SpeedMonitor.resetCooldown();
+      SpeedMonitor.evaluate(state.speedKmh);
+    });
+
+    dom.settingWikiEnabled.addEventListener('change', (e) => {
+      state.settings.wikiFactsEnabled = e.target.checked;
+      saveSettings();
+      showToast(
+        state.settings.wikiFactsEnabled ? 'Wikipedia Audio Facts Enabled' : 'Wikipedia Audio Facts Disabled',
+        3,
+        2200
+      );
+    });
+
+    dom.settingImpactEnabled.addEventListener('change', (e) => {
+      state.settings.impactLockEnabled = e.target.checked;
+      saveSettings();
+    });
+
+    dom.btnEnableMotion.addEventListener('click', () => {
+      ImpactDetector.requestPermission();
+    });
+
+    dom.btnTestImpact.addEventListener('click', () => {
+      ImpactDetector.triggerImpactLock(2.4, true);
+    });
+
+    dom.settingFuelEconomy.addEventListener('change', (e) => {
+      state.settings.fuelEconomyKmL = clamp(Number(e.target.value) || 12, 3, 45);
+      saveSettings();
+      TripLogger.updateUI();
+    });
+
+    dom.settingFuelPrice.addEventListener('change', (e) => {
+      state.settings.fuelPriceLkr = clamp(Number(e.target.value) || 340, 50, 2000);
+      saveSettings();
+      TripLogger.updateUI();
+    });
+
+    // Trip Actions
+    dom.btnDownloadGpx.addEventListener('click', () => TripLogger.exportGPX());
+    dom.btnResetTrip.addEventListener('click', () => TripLogger.reset());
 
     // Lane Calibration Sliders
     dom.calibHorizon.addEventListener('input', (e) => {
@@ -2235,14 +4062,14 @@ out center 40;
       state.calib = { ...DEFAULT_CALIB };
       syncCalibrationInputs();
       saveCalibration();
-      showToast('Lane guides reset to default', 2, 2000);
+      showToast('Lane guides reset to default', 3, 2000);
     });
 
     // Bottom Control Dock
     dom.btnRec.addEventListener('click', () => {
       if (state.isRecording) {
         DashcamRecorder.stop();
-        showToast('Loop recording stopped & clip buffered', 2, 2600);
+        showToast('Loop recording stopped & clip buffered', 3, 2600);
       } else {
         DashcamRecorder.start();
       }
@@ -2258,7 +4085,7 @@ out center 40;
       dom.btnSafety.setAttribute('aria-pressed', String(state.safetyEnabled));
       dom.btnSafety.querySelector('.dock-label').textContent = state.safetyEnabled ? 'Safety On' : 'Safety Off';
       VisionEngine.resetBaselines();
-      showToast(state.safetyEnabled ? 'AI Vision Safety Enabled (4 FPS)' : 'AI Vision Safety Paused', 2, 2400);
+      showToast(state.safetyEnabled ? 'AI Vision & Road Hazards Enabled' : 'Safety Alerts Paused', 3, 2400);
     });
 
     dom.btnTourGuide.addEventListener('click', () => {
@@ -2266,7 +4093,7 @@ out center 40;
       dom.btnTourGuide.classList.toggle('active', state.tourGuideEnabled);
       dom.btnTourGuide.setAttribute('aria-pressed', String(state.tourGuideEnabled));
       dom.btnTourGuide.querySelector('.dock-label').textContent = state.tourGuideEnabled ? 'Tour On' : 'Tour Off';
-      showToast(state.tourGuideEnabled ? 'GPS Tour Guide Enabled' : 'GPS Tour Guide Paused', 2, 2400);
+      showToast(state.tourGuideEnabled ? 'GPS Tour Guide Enabled' : 'GPS Tour Guide Paused', 3, 2400);
     });
 
     dom.btnMute.addEventListener('click', () => {
@@ -2276,7 +4103,7 @@ out center 40;
       dom.muteIcon.textContent = state.muted ? '🔇' : '🔊';
       dom.muteLabel.textContent = state.muted ? 'Muted' : 'Voice On';
       if (state.muted) VoiceEngine.cancelAll();
-      showToast(state.muted ? 'Voice Alerts Muted' : 'Bilingual Voice Alerts Active', 2, 2200);
+      showToast(state.muted ? 'Voice Alerts Muted' : 'Bilingual Voice Alerts Active', 3, 2200);
     });
 
     dom.btnDemoMode.addEventListener('click', () => {
@@ -2288,17 +4115,17 @@ out center 40;
     });
 
     // Demo Toolbar Manual Trigger Controls
-    dom.btnDemoHazard.addEventListener('click', () => {
-      DemoEngine.triggerSimulatedHazard();
-    });
-    dom.btnDemoDrift.addEventListener('click', () => {
-      DemoEngine.triggerSimulatedDrift();
-    });
-    dom.btnDemoPoi.addEventListener('click', () => {
-      DemoEngine.triggerNextPoiNow();
-    });
+    dom.btnDemoHazard.addEventListener('click', () => DemoEngine.triggerSimulatedHazard());
+    dom.btnDemoRail.addEventListener('click', () => DemoEngine.triggerSimulatedRailway());
+    dom.btnDemoCurve.addEventListener('click', () => DemoEngine.triggerSimulatedCurve());
+    dom.btnDemoDrift.addEventListener('click', () => DemoEngine.triggerSimulatedDrift());
+    dom.btnDemoSpeed.addEventListener('click', () => DemoEngine.triggerSimulatedSpeedBreach());
+    dom.btnDemoPoi.addEventListener('click', () => DemoEngine.triggerNextPoiNow());
+
     dom.demoSpeedSlider.addEventListener('input', (e) => {
-      state.speedKmh = Number(e.target.value);
+      const v = Number(e.target.value);
+      state.speedKmh = v;
+      dom.demoSpeedReadout.textContent = String(v);
       TourGuideEngine.updateTelemetryUI();
     });
   }
@@ -2318,7 +4145,11 @@ out center 40;
 
   function init() {
     syncCalibrationInputs();
+    syncSettingsInputs();
     bindEvents();
+    MiniMapEngine.init();
+    MyPinsEngine.init();
+    ImpactDetector.init();
     ClipStore.refreshClipsUI();
     HudRenderer.start();
     VisionEngine.start();

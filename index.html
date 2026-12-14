@@ -6,10 +6,12 @@
   <meta name="theme-color" content="#080d1a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="description" content="LankaDrive AI — Standalone Smart Dashcam, Vision Safety Alerts & Bilingual Sri Lankan GPS Tour Guide PWA." />
+  <meta name="description" content="LankaDrive AI — Standalone Smart Dashcam, Vision Safety Alerts, Live Mini-Map & Bilingual Sri Lankan GPS Tour Guide PWA." />
   <title>LankaDrive AI — Smart Dashcam &amp; Co-Pilot</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070c18'/%3E%3Cpath d='M16 48 L28 18 L36 18 L48 48' fill='none' stroke='%2300e5ff' stroke-width='4' stroke-linecap='round'/%3E%3Ccircle cx='48' cy='16' r='5' fill='%23ff1744'/%3E%3C/svg%3E" />
+  <!-- Leaflet.js CSS (Free CDN) -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -33,7 +35,7 @@
               <span class="icon">🛣️</span> Start Demo Drive
             </button>
           </div>
-          <p id="initStatusMsg" class="status-hint">Ready • 3-min Loop REC • 4 FPS Vision • Bilingual SI/EN</p>
+          <p id="initStatusMsg" class="status-hint">Ready • Telemetry Burn-In REC • Live Mini-Map • Sri Lanka Hazard &amp; Tour AI</p>
         </div>
       </div>
     </div>
@@ -41,17 +43,20 @@
     <!-- Top Status HUD Bar -->
     <header class="top-bar glass-panel" role="banner">
       <div class="top-group top-left">
-        <!-- Speedometer -->
-        <div class="speed-cluster" title="Vehicle Speed &amp; Heading">
+        <!-- Speedometer + Clickable Speed Limit Sign -->
+        <div id="speedCluster" class="speed-cluster" title="Vehicle Speed &amp; Heading">
           <span id="speedValue" class="speed-value">0</span>
           <div class="speed-meta">
             <span class="speed-unit">km/h</span>
             <span id="headingBadge" class="heading-badge">N 0°</span>
           </div>
+          <button id="speedLimitBadge" class="speed-limit-sign" title="Max Speed Limit Alert (Tap to configure)">
+            <span id="speedLimitVal">60</span>
+          </button>
         </div>
 
         <!-- REC Status & Loop Buffer -->
-        <button id="btnClipsDrawer" class="rec-pill" title="View recorded 3-minute loop clips">
+        <button id="btnClipsDrawer" class="rec-pill" title="View recorded 3-minute loop &amp; locked clips">
           <span id="recDot" class="rec-dot"></span>
           <span id="recTimer" class="rec-timer">00:00</span>
           <span id="clipCountBadge" class="clip-count">0/3</span>
@@ -65,6 +70,10 @@
             <span class="gps-dot"></span>
             <span id="gpsStatusText">GPS Wait</span>
           </span>
+          <button id="btnTripPanel" class="trip-pill" title="Trip Summary, Fuel Estimator &amp; GPX Export">
+            <span>🛣️</span>
+            <span id="tripMiniDist">0.0 km</span>
+          </button>
         </div>
       </div>
 
@@ -75,13 +84,19 @@
         <!-- Camera / Driver Monitor Toggle -->
         <button id="btnCameraMode" class="hud-chip" title="Switch between Road View (Rear) and Driver Monitor (Front)">
           <span id="cameraModeIcon">🚗</span>
-          <span id="cameraModeLabel">Road</span>
+          <span id="cameraModeLabel" class="hide-xs">Road</span>
         </button>
 
         <!-- Lane Calibration Toggle -->
         <button id="btnCalibrate" class="hud-chip" title="Adjust Lane Guide Lines">
           <span>📐</span>
-          <span class="hide-xs">Lanes</span>
+          <span class="hide-sm">Lanes</span>
+        </button>
+
+        <!-- Windshield Reflection HUD Mode -->
+        <button id="btnMirrorHud" class="hud-chip" title="Toggle Windshield Reflection HUD Mode (Horizontal Mirror)">
+          <span>🪞</span>
+          <span class="hide-sm">HUD</span>
         </button>
 
         <!-- Language Switcher -->
@@ -93,10 +108,45 @@
         <button id="btnDarkHud" class="hud-chip" title="Toggle Dark HUD Battery-Saver Mode">
           <span id="darkHudIcon">🌙</span>
         </button>
+
+        <!-- Settings & Co-Pilot Drawer -->
+        <button id="btnSettings" class="hud-chip" title="Settings, Speed Limit, Impact Lock, Fuel &amp; My Pins">
+          <span>⚙️</span>
+        </button>
       </div>
     </header>
 
-    <!-- Priority 1 Safety Alert Banner -->
+    <!-- Live Side Mini-Map Widget (Docked Right) -->
+    <section id="miniMapDock" class="mini-map-dock glass-panel" aria-label="Live Heading-Up Mini-Map">
+      <div class="mini-map-header">
+        <span id="mapModeTag" class="map-mode-tag">▲ HDG-UP</span>
+        <div class="mini-map-controls">
+          <button id="btnMapOrientation" class="map-ctrl-btn active" title="Toggle Heading-Up vs North-Up">🧭</button>
+          <button id="btnMapExpand" class="map-ctrl-btn" title="Expand / Shrink Mini-Map">⤢</button>
+          <button id="btnMapToggle" class="map-ctrl-btn" title="Collapse / Hide Mini-Map">✕</button>
+        </div>
+      </div>
+      <div id="miniMapFrame" class="mini-map-frame">
+        <div id="miniMapViewport" class="mini-map-viewport">
+          <div id="miniMap" class="mini-map-canvas"></div>
+        </div>
+        <div id="mapOfflineNotice" class="map-offline-notice hidden">Map tiles offline</div>
+      </div>
+      <div class="mini-map-legend">
+        <span><i class="leg-dot leg-poi"></i>POI</span>
+        <span><i class="leg-dot leg-rail"></i>Rail</span>
+        <span><i class="leg-dot leg-curve"></i>Curve</span>
+        <span><i class="leg-dot leg-pin"></i>Pin</span>
+      </div>
+    </section>
+
+    <!-- Restore Collapsed Mini-Map Floating Pill -->
+    <button id="btnMapRestore" class="map-restore-pill glass-panel hidden" title="Show Live Mini-Map">
+      <span>🗺️</span>
+      <span>Map</span>
+    </button>
+
+    <!-- Priority 1 / 2 Safety Alert Banner -->
     <div id="safetyBanner" class="safety-banner hidden" role="alert" aria-live="assertive">
       <div class="safety-banner-inner">
         <span id="safetyIcon" class="safety-icon">⚠️</span>
@@ -115,6 +165,7 @@
         <div class="poi-info">
           <div id="poiAheadName" class="poi-name">Place Ahead</div>
           <div id="poiAheadMeta" class="poi-meta">Landmark • 120m</div>
+          <div id="poiAheadWiki" class="poi-wiki hidden"></div>
         </div>
       </div>
       <div class="poi-progress"><div id="poiAheadProgress" class="poi-progress-bar"></div></div>
@@ -129,6 +180,7 @@
           <div id="poiLeftName" class="poi-name">Galle Face Hotel</div>
           <div id="poiLeftMeta" class="poi-meta">Hotel • 95m</div>
           <div id="poiLeftSi" class="poi-si">වම් පසින් පසු කරමින් සිටී</div>
+          <div id="poiLeftWiki" class="poi-wiki hidden"></div>
         </div>
       </div>
       <div class="poi-progress"><div id="poiLeftProgress" class="poi-progress-bar"></div></div>
@@ -143,10 +195,31 @@
           <div id="poiRightName" class="poi-name">Fort Police Station</div>
           <div id="poiRightMeta" class="poi-meta">Police • 110m</div>
           <div id="poiRightSi" class="poi-si">දකුණු පසින් පොලිස් ස්ථානයක් ඇත</div>
+          <div id="poiRightWiki" class="poi-wiki hidden"></div>
         </div>
       </div>
       <div class="poi-progress"><div id="poiRightProgress" class="poi-progress-bar"></div></div>
     </aside>
+
+    <!-- Thumb-Friendly "Pin Spot" HUD Action + Quick Tag Popover -->
+    <div class="pin-hud-wrap">
+      <div id="pinPopover" class="pin-popover glass-panel hidden" role="dialog" aria-label="Pin Current Spot">
+        <div class="pin-pop-header">
+          <span>📌 Save Current Spot</span>
+          <button id="btnClosePinPop" class="icon-close sm" aria-label="Close">✕</button>
+        </div>
+        <input id="pinNoteInput" class="hud-input" type="text" maxlength="48" placeholder="Optional note (e.g. Best Kottu)" />
+        <div class="pin-tag-grid">
+          <button class="pin-tag-btn tag-food" data-pin-tag="food">🍜 Good Food</button>
+          <button class="pin-tag-btn tag-shortcut" data-pin-tag="shortcut">🔀 Shortcut</button>
+          <button class="pin-tag-btn tag-caution" data-pin-tag="caution">⚠️ Caution / Checkpoint</button>
+        </div>
+      </div>
+      <button id="btnPinSpot" class="pin-spot-btn glass-panel" title="Save current GPS spot to My Pins">
+        <span class="pin-spot-icon">📌</span>
+        <span class="pin-spot-label">Pin Spot</span>
+      </button>
+    </div>
 
     <!-- Voice Subtitle / Toast Bar -->
     <div id="voiceToast" class="voice-toast glass-panel hidden" aria-live="polite">
@@ -157,16 +230,19 @@
     <!-- Demo Drive Floating Toolbar (visible only in Demo Mode) -->
     <div id="demoToolbar" class="demo-toolbar glass-panel hidden">
       <div class="demo-header">
-        <span class="demo-badge">DEMO DRIVE • COLOMBO GALLE RD</span>
-        <span id="demoCoords" class="demo-coords">6.9271, 79.8445</span>
+        <span class="demo-badge">DEMO DRIVE • COLOMBO COASTAL ROUTE</span>
+        <span id="demoCoords" class="demo-coords">6.9318, 79.8442</span>
       </div>
       <div class="demo-actions">
-        <button id="btnDemoHazard" class="demo-btn danger">⚠ Hazard</button>
-        <button id="btnDemoDrift" class="demo-btn warn">⇄ Lane Drift</button>
-        <button id="btnDemoPoi" class="demo-btn info">📍 Next POI</button>
+        <button id="btnDemoHazard" class="demo-btn danger" title="Priority 1 Crossing Hazard">⚠ Hazard</button>
+        <button id="btnDemoRail" class="demo-btn danger" title="Priority 1 Railway Crossing Ahead">🚂 Rail</button>
+        <button id="btnDemoCurve" class="demo-btn warn" title="Priority 2 Sharp Curve Ahead">↪ Curve</button>
+        <button id="btnDemoDrift" class="demo-btn warn" title="Priority 2 Lane Departure">⇄ Drift</button>
+        <button id="btnDemoSpeed" class="demo-btn warn" title="Priority 2 Speed Limit Breach">🚨 Speed</button>
+        <button id="btnDemoPoi" class="demo-btn info" title="Priority 3 Left/Right POI + Wiki">📍 POI</button>
         <label class="demo-speed-wrap">
-          <span>Speed</span>
-          <input id="demoSpeedSlider" type="range" min="15" max="90" value="48" />
+          <span id="demoSpeedReadout">48</span>
+          <input id="demoSpeedSlider" type="range" min="15" max="120" value="48" />
         </label>
       </div>
     </div>
@@ -196,16 +272,144 @@
       <button id="btnResetCalib" class="btn-secondary full-width">Reset Defaults</button>
     </div>
 
-    <!-- Stored Loop Clips Drawer -->
+    <!-- Stored Loop & Locked Clips Drawer -->
     <div id="clipsModal" class="floating-panel glass-panel hidden" role="dialog" aria-label="Loop Recording Clips">
       <div class="panel-header">
-        <h3>Loop Buffer (Latest 3 Clips)</h3>
+        <h3>Dashcam Clips (Watermark REC)</h3>
         <button id="btnCloseClips" class="icon-close" aria-label="Close">✕</button>
       </div>
-      <p class="panel-note">3-minute loop segments stored in browser IndexedDB. Tap Save to download any clip.</p>
+      <p class="panel-note">3-minute loop clips include live GPS/speed telemetry burn-in. Impact-locked clips (🔒) are protected from loop overwrite.</p>
       <div id="clipsList" class="clips-list">
         <div class="empty-clips">No clips recorded yet. Press REC to start loop recording.</div>
       </div>
+    </div>
+
+    <!-- Trip Summary, Fuel Estimator & GPX Export Modal -->
+    <div id="tripModal" class="floating-panel glass-panel hidden" role="dialog" aria-label="Trip Summary &amp; Fuel Estimator">
+      <div class="panel-header">
+        <h3>Trip Logger &amp; Fuel Estimator</h3>
+        <button id="btnCloseTrip" class="icon-close" aria-label="Close">✕</button>
+      </div>
+      <div class="trip-stats-grid">
+        <div class="trip-stat">
+          <span class="trip-stat-label">Distance</span>
+          <strong id="tripDistanceVal">0.00 km</strong>
+        </div>
+        <div class="trip-stat">
+          <span class="trip-stat-label">Elapsed Time</span>
+          <strong id="tripElapsedVal">00:00:00</strong>
+        </div>
+        <div class="trip-stat">
+          <span class="trip-stat-label">Avg Speed</span>
+          <strong id="tripAvgSpeedVal">0 km/h</strong>
+        </div>
+        <div class="trip-stat">
+          <span class="trip-stat-label">Est. Fuel Used</span>
+          <strong id="tripFuelVal">0.00 L</strong>
+        </div>
+        <div class="trip-stat">
+          <span class="trip-stat-label">Est. Fuel Cost</span>
+          <strong id="tripCostVal">LKR 0</strong>
+        </div>
+        <div class="trip-stat">
+          <span class="trip-stat-label">GPS Trackpoints</span>
+          <strong id="tripPointsVal">0</strong>
+        </div>
+      </div>
+      <p id="tripFuelMeta" class="panel-note">Rate: 12 km/L • LKR 340/L (adjust in Settings ⚙️)</p>
+      <div class="trip-actions">
+        <button id="btnDownloadGpx" class="btn-primary">⬇ Download .GPX</button>
+        <button id="btnResetTrip" class="btn-secondary">↺ Reset</button>
+      </div>
+    </div>
+
+    <!-- Settings, Speed Limit, Impact Lock, Fuel & My Pins Modal -->
+    <div id="settingsModal" class="floating-panel settings-panel glass-panel hidden" role="dialog" aria-label="Co-Pilot Settings">
+      <div class="panel-header">
+        <h3>Co-Pilot Settings</h3>
+        <button id="btnCloseSettings" class="icon-close" aria-label="Close">✕</button>
+      </div>
+
+      <!-- Max Speed Limit Alert -->
+      <section class="setting-section">
+        <div class="setting-row-head">
+          <h4>Max Speed Limit Alert</h4>
+          <label class="toggle-switch">
+            <input id="settingSpeedAlertEnabled" type="checkbox" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="preset-chips" id="speedPresetChips">
+          <button class="preset-chip" data-speed="40">40</button>
+          <button class="preset-chip" data-speed="50">50</button>
+          <button class="preset-chip" data-speed="60">60</button>
+          <button class="preset-chip" data-speed="70">70</button>
+          <button class="preset-chip" data-speed="80">80</button>
+          <button class="preset-chip" data-speed="100">100</button>
+        </div>
+        <div class="setting-inline">
+          <label for="settingSpeedLimit">Custom Limit (km/h)</label>
+          <input id="settingSpeedLimit" class="hud-input num-input" type="number" min="20" max="160" step="5" value="60" />
+        </div>
+      </section>
+
+      <!-- Tour Guide Wikipedia Facts -->
+      <section class="setting-section">
+        <div class="setting-row-head">
+          <div>
+            <h4>Wikipedia Audio Facts</h4>
+            <p class="setting-desc">Read a 1-sentence fact for temples &amp; historic sites</p>
+          </div>
+          <label class="toggle-switch">
+            <input id="settingWikiEnabled" type="checkbox" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Auto-Impact / Hard-Braking Lock -->
+      <section class="setting-section">
+        <div class="setting-row-head">
+          <div>
+            <h4>Auto-Impact / Hard-Brake Lock</h4>
+            <p id="motionStatusText" class="setting-desc">Accelerometer: Ready</p>
+          </div>
+          <label class="toggle-switch">
+            <input id="settingImpactEnabled" type="checkbox" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="setting-btn-row">
+          <button id="btnEnableMotion" class="btn-secondary sm-btn">📱 Enable iOS Motion Sensor</button>
+          <button id="btnTestImpact" class="btn-secondary sm-btn">⚡ Test Lock</button>
+        </div>
+      </section>
+
+      <!-- Fuel Estimator -->
+      <section class="setting-section">
+        <h4>Fuel Estimator</h4>
+        <div class="setting-grid-2">
+          <label class="field-stack">
+            <span>Efficiency (km/L)</span>
+            <input id="settingFuelEconomy" class="hud-input" type="number" min="3" max="45" step="0.5" value="12" />
+          </label>
+          <label class="field-stack">
+            <span>Fuel Price (LKR/L)</span>
+            <input id="settingFuelPrice" class="hud-input" type="number" min="50" max="2000" step="5" value="340" />
+          </label>
+        </div>
+      </section>
+
+      <!-- Saved My Pins -->
+      <section class="setting-section">
+        <div class="setting-row-head">
+          <h4>My Saved Pins (<span id="savedPinsCount">0</span>)</h4>
+          <button id="btnOpenTripFromSettings" class="link-btn">Trip &amp; GPX →</button>
+        </div>
+        <div id="myPinsList" class="pins-list">
+          <div class="empty-clips">No saved pins yet. Tap 📌 Pin Spot on the HUD while driving.</div>
+        </div>
+      </section>
     </div>
 
     <!-- Bottom Control Dock -->
@@ -242,6 +446,8 @@
     </nav>
   </div>
 
+  <!-- Leaflet.js Library (Free CDN) -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="./app.js"></script>
 </body>
 </html>
